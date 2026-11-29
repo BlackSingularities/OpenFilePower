@@ -1,12 +1,27 @@
-# OpenFilePower
+<!-- header:start -->
+<h1 align="center">OpenFilePower</h1>
 
-<!-- posters:start -->
 <p align="center">
-  <img src="docs/posters/android.png" alt="OpenFilePower – Android" width="460">
+  <a href="https://redzikowski.com/portfolio/openfilepower"><img src="docs/readme/icon.png" alt="OpenFilePower" width="128" height="128"></a>
 </p>
 
-<p align="center"><a href="https://redzikowski.com/portfolio/openfilepower">redzikowski.com/portfolio/openfilepower</a></p>
-<!-- posters:end -->
+<p align="center">
+  <strong>Pliki, zdjęcia RAW i NAS w jednej przestrzeni roboczej z kartami folderów.</strong><br>
+  <em>Files, RAW photos and your NAS in one workspace with folder tabs.</em>
+</p>
+
+<p align="center">
+  <a href="https://redzikowski.com/portfolio/openfilepower"><img alt="download" src="https://img.shields.io/github/v/release/BlackSingularities/OpenFilePower?label=download&color=fe7d37&filter=v*"></a>
+  <a href="https://buycoffee.to/adamredzikowski"><img alt="support buycoffee.to" src="https://img.shields.io/badge/support-buycoffee.to-ff5f5f"></a>
+  <img alt="Android 8+" src="https://img.shields.io/badge/Android-8%2B-34A853">
+</p>
+
+<p align="center">
+  <img src="docs/readme/screenshot-1.webp" alt="Ekran główny: najnowsze pliki, miejsca i kategorie" width="260">
+  <img src="docs/readme/screenshot-2.webp" alt="OpenFilePower – Start (Android)" width="260">
+  <img src="docs/readme/screenshot-3.webp" alt="OpenFilePower – Galeria (Android)" width="260">
+</p>
+<!-- header:end -->
 
 Kombajn do plików, zdjęć i wideo na Androida – cała pamięć urządzenia, karty SD, foldery systemowe i NAS w jednej przestrzeni z kartami, galeria z obsługą RAW, histogramem i trybem sesji na żywo. Kotlin, Jetpack Compose, czarno-biały interfejs wspólny z [OpenPDF](https://github.com/BlackSingularities/OpenPDF). Bez reklam i telemetrii.
 
@@ -75,3 +90,13 @@ MIT. Zależności zachowują własne licencje (m.in. jcifs-ng: LGPL-2.1). Zobacz
 **Projekt i wykonanie: [redzikowski.com](https://redzikowski.com)**
 
 <a href="https://buycoffee.to/adamredzikowski" target="_blank"><img src="https://buycoffee.to/static/img/share/share-button-dark--pl.png" style="width: 351px; height: 92px" width="351" height="92" alt="Postaw kawę dla adamredzikowski na buycoffee.to"></a>
+
+## Plakaty
+
+<!-- posters:start -->
+<p align="center">
+  <img src="docs/posters/android.png" alt="OpenFilePower – Android" width="460">
+</p>
+
+<p align="center"><a href="https://redzikowski.com/portfolio/openfilepower">redzikowski.com/portfolio/openfilepower</a></p>
+<!-- posters:end -->
