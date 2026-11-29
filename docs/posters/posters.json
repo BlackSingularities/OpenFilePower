@@ -11,12 +11,54 @@
       "title": "Wszystkie pliki *w jednym miejscu*",
       "lead": "Pliki z telefonu, karty, USB i domowego NAS-a w kartach folderów, z galerią zdjęć RAW i synchronizacją.",
       "shots": [
-        { "src": "../screenshots/android/01-start.png", "caption": "Start" },
-        { "src": "../screenshots/android/02-galeria.png", "caption": "Galeria" },
-        { "src": "../screenshots/android/03-foldery.png", "caption": "Karty folderów" }
+        {
+          "src": "../screenshots/android/01-start.png",
+          "caption": "Start"
+        },
+        {
+          "src": "../screenshots/android/02-galeria.png",
+          "caption": "Galeria"
+        },
+        {
+          "src": "../screenshots/android/03-foldery.png",
+          "caption": "Karty folderów"
+        }
       ],
-      "features": ["karty folderów", "NAS przez SMB 2/3", "galeria RAW z histogramem", "synchronizacja z NAS, SD i USB", "kategorie plików"],
-      "meta": "Android 8 lub nowszy"
+      "features": [
+        "karty folderów",
+        "NAS przez SMB 2/3",
+        "galeria RAW z histogramem",
+        "synchronizacja z NAS, SD i USB",
+        "kategorie plików"
+      ],
+      "meta": "Android 8 lub nowszy",
+      "en": {
+        "file": "android-en.png",
+        "title": "All your files *in one place*",
+        "lead": "Files from the phone, SD card, USB and your home NAS in folder tabs, with a RAW photo gallery and sync.",
+        "features": [
+          "folder tabs",
+          "NAS over SMB 2/3",
+          "RAW gallery with histogram",
+          "sync with NAS, SD and USB",
+          "file categories"
+        ],
+        "meta": "Android 8 or newer",
+        "shots": [
+          {
+            "caption": "Home"
+          },
+          {
+            "caption": "Gallery"
+          },
+          {
+            "caption": "Folder tabs"
+          }
+        ]
+      }
     }
-  ]
+  ],
+  "en": {
+    "label": "files · RAW photos · NAS"
+  }
 }
