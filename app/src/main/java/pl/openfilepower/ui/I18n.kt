@@ -617,6 +617,7 @@ Pomysł i wykonanie => Idea and development
 Kontakt => Contact
 Postaw kawę => Buy me a coffee
 Wesprzyj rozwój na buycoffee.to => Support development on buycoffee.to
+Wesprzyj rozwój przez PayPal => Support development via PayPal
 Zapisz => Save
 Przenieść do kosza? => Move to trash?
 Usunąć trwale? => Delete permanently?

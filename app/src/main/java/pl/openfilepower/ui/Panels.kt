@@ -163,6 +163,7 @@ import pl.openfilepower.*
                 ActionRow(Icons.Rounded.BugReport, pl.openfilepower.feedback.FeedbackText.entryTitle, pl.openfilepower.feedback.FeedbackText.entrySubtitle) { open() }
             }
             ActionRow(Icons.Rounded.LocalCafe, "Postaw kawę", "Wesprzyj rozwój na buycoffee.to") { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://buycoffee.to/adamredzikowski")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
+            ActionRow(Icons.Rounded.Payments, "PayPal", "Wesprzyj rozwój przez PayPal") { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://paypal.me/AdamRedzikowski")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
         }
         Spacer(Modifier.height(24.dp))
     }
