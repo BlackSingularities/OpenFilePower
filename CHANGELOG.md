@@ -1,3 +1,7 @@
+## 1.0.12
+
+- Zaznaczanie: przytrzymany element zostaje zaznaczony po zdjęciu palca, a kolejne dotknięcia dokładają lub zdejmują pojedyncze elementy – można zaznaczyć np. 5. i 10. bez przeciągania.
+
 ## 1.0.11
 
 - Obok „Postaw kawę” jest teraz także link PayPal do wsparcia rozwoju.
