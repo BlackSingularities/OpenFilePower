@@ -1,4 +1,4 @@
-## Niewydane
+## 1.1.0
 
 - Synchronizacja: folder, którego nie da się odczytać (FTP, pamięć USB, chmura), jest błędem, a nie pustym folderem – pliki po drugiej stronie nie są już przez to usuwane.
 - „Zastąp”: poprzednia wersja znika dopiero po pełnym zapisaniu nowej, a gdy kosz jest włączony i obsługuje dany nośnik, trafia do kosza. Zastąpienie pliku nim samym (ten sam folder dodany jako dwa źródła) niczego nie usuwa.
