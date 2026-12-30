@@ -20,8 +20,10 @@ import java.util.concurrent.TimeUnit
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val pairs = SyncStore(applicationContext).pairs().filter { it.auto }
+        val roots = Preferences(applicationContext).roots()
         for (pair in pairs) {
             if (isStopped) break
+            if (SyncRunner.waiting(applicationContext, pair, roots) != null) continue
             val state = SyncStore(applicationContext).state(pair.id)
             if (state.guard != null) continue // czeka na potwierdzenie w aplikacji
             val run = runCatching { SyncRunner.run(applicationContext, pair, "w tle") }.getOrNull() ?: continue

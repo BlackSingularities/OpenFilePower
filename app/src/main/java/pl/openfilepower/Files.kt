@@ -34,7 +34,11 @@ data class Place(val root: String, val parts: List<String> = emptyList()) {
 }
 
 /** Źródło plików: folder SAF (content://), pamięć z pełnym dostępem (file://) albo udział SMB (smb://). */
-data class Root(val id: String, val name: String, val address: String, val user: String = "", val domain: String = "", val password: String = "") {
+data class Root(val id: String, val name: String, val address: String, val user: String = "", val domain: String = "", val password: String = "",
+    /** Klucz prywatny SSH (treść pliku) dla SFTP; [password] jest wtedy hasłem klucza. */
+    val key: String = "",
+    /** SMB: wymagaj podpisywania pakietów (wykrywa podmianę danych w sieci). Połączenia sprzed tej opcji mają je wyłączone. */
+    val signing: Boolean = false) {
     /** Udział SMB. */
     val smb get() = address.startsWith("smb://")
     /** SFTP, FTP lub WebDAV. */
@@ -53,6 +57,13 @@ data class Clip(val items: List<Item>, val move: Boolean)
 
 /** Co zrobić, gdy w celu istnieje element o tej samej nazwie. */
 enum class Conflict(val label: String) { FAIL("Przerwij"), SKIP("Pomiń"), KEEP_BOTH("Zachowaj oba"), REPLACE("Zastąp") }
+/** Dodatkowe warunki wyszukiwania: treść plików tekstowych, data zmiany i rozmiar. */
+data class SearchFilter(val content: Boolean = false, val after: Long = 0, val minSize: Long = 0, val maxSize: Long = Long.MAX_VALUE) {
+    val active get() = content || narrows
+    /** Zawęża wynik także bez wpisanego tekstu. */
+    val narrows get() = after > 0 || minSize > 0 || maxSize < Long.MAX_VALUE
+    fun accepts(item: Item) = item.modified >= after && (minSize == 0L && maxSize == Long.MAX_VALUE || !item.directory && item.size in minSize..maxSize)
+}
 data class Measure(val files: Int, val folders: Int, val bytes: Long)
 
 object FileRules {
@@ -112,17 +123,13 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
     private val remotes = mutableMapOf<Root, RemoteFs>()
     /** Połączenie SFTP/FTP/WebDAV – jedno na źródło, otwierane przy pierwszym użyciu. */
     @Synchronized fun remote(root: Root): RemoteFs = remotes.getOrPut(root) { RemoteConnections.open(context, root) }
+    /** Zamyka połączenie źródła, które usunięto lub zmieniono. */
+    @Synchronized fun disconnect(root: Root) { remotes.remove(root)?.let { fs -> kotlin.concurrent.thread(isDaemon = true) { runCatching { fs.close() } } }; smbContexts.remove(root) }
     private fun remoteItem(place: Place, e: RemoteEntry) = Item(place, e.name, e.directory, if (e.directory) 0 else e.size, e.modified, if (e.directory) "inode/directory" else FileRules.mime(e.name))
     fun root(place: Place) = roots().firstOrNull { it.id == place.root } ?: error("Folder został odłączony")
 
     @Synchronized private fun smbContext(root: Root): CIFSContext = smbContexts.getOrPut(root) {
-        val config = Properties().apply {
-            setProperty("jcifs.smb.client.minVersion", "SMB202")
-            setProperty("jcifs.smb.client.maxVersion", "SMB311")
-            setProperty("jcifs.smb.client.connTimeout", "10000")
-            setProperty("jcifs.smb.client.responseTimeout", "15000")
-        }
-        BaseContext(PropertyConfiguration(config)).withCredentials(NtlmPasswordAuthenticator(root.domain, root.user, root.password))
+        BaseContext(PropertyConfiguration(smbProperties(10000, 15000, root.signing && root.user.isNotBlank()))).withCredentials(NtlmPasswordAuthenticator(root.domain, root.user, root.password))
     }
     private fun smb(place: Place, directory: Boolean = false): SmbFile {
         val root = root(place)
@@ -213,10 +220,16 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         val parent = place.parent() ?: return null
         return runCatching { list(parent).firstOrNull { it.name == place.parts.last() } }.getOrNull()
     }
-    fun input(item: Item): InputStream {
+    /** [offset] – od którego bajtu czytać; źródła sieciowe pomijają początek bez pobierania. */
+    fun input(item: Item, offset: Long = 0): InputStream {
+        if (offset > 0 && !root(item.place).remote) {
+            val stream = input(item)
+            try { var left = offset; while (left > 0) { val n = stream.skip(left); check(n > 0) { "Plik jest krótszy niż oczekiwano" }; left -= n } } catch (e: Throwable) { stream.close(); throw e }
+            return stream
+        }
         val root = root(item.place)
         return when {
-            root.remote -> remote(root).input(item.place.parts)
+            root.remote -> remote(root).input(item.place.parts, offset)
             root.smb -> smb(item.place).inputStream
             root.direct -> file(item.place).inputStream()
             else -> context.contentResolver.openInputStream(item.localUri ?: document(item.place).uri) ?: error("Nie można odczytać pliku")
@@ -272,6 +285,36 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
             else -> check(document(item.place).renameTo(name)) { "Zmiana nazwy nie powiodła się" }
         }
     }
+    /**
+     * Zmienia wiele nazw naraz jako całość: sprawdza kolizje przed pierwszą zmianą, a zamiany nazw między plikami
+     * (a→b, b→a) prowadzi przez nazwy tymczasowe. Błąd lub anulowanie przywraca nazwy już zmienione.
+     */
+    fun renameAll(changes: List<Pair<Item, String>>, cancelled: () -> Boolean = { false }, progress: (String) -> Unit = {}) {
+        val todo = changes.filter { it.first.name != it.second }
+        todo.forEach { (_, name) -> FileRules.validateName(name) }
+        val direct = mutableListOf<Pair<Item, String>>(); val viaTemp = mutableListOf<Pair<Item, String>>()
+        todo.groupBy { it.first.place.parent() ?: error("Nie można zmienić nazwy źródła") }.forEach { (parent, group) ->
+            require(group.map { it.second.lowercase() }.distinct().size == group.size) { "Nowe nazwy powtarzają się" }
+            val own = group.map { it.first.name }.toSet()
+            val others = list(parent).map { it.name }.filterNot { it in own }.map { it.lowercase() }.toSet()
+            group.firstOrNull { it.second.lowercase() in others }?.let { error("Nazwa już istnieje: ${it.second}") }
+            val sources = own.map { it.lowercase() }.toSet()
+            group.forEach { change -> if (change.second.lowercase() in sources && !change.second.equals(change.first.name, true)) viaTemp += change else direct += change }
+        }
+        val done = ArrayDeque<Pair<Item, String>>()
+        fun step(item: Item, name: String): Item {
+            rename(item, name)
+            return item.copy(place = item.place.parent()!!.child(name), name = name).also { done.addFirst(it to item.name) }
+        }
+        try {
+            val waiting = viaTemp.mapIndexed { i, (item, name) -> if (cancelled()) throw CancellationException("Anulowano"); step(item, ".ofp-nazwa-$i-${item.name}") to name }
+            (direct + waiting).forEach { (item, name) -> if (cancelled()) throw CancellationException("Anulowano"); step(item, name); progress(name) }
+        } catch (e: Throwable) {
+            val stuck = done.filter { (item, old) -> runCatching { rename(item, old) }.isFailure }
+            if (stuck.isNotEmpty()) throw IllegalStateException("${e.message}. Nie udało się przywrócić nazw: " + stuck.joinToString { "${it.first.name} (było ${it.second})" }, e)
+            throw e
+        }
+    }
     fun delete(item: Item) {
         require(item.place.parts.isNotEmpty()) { "Nie można usunąć źródła" }
         val root = root(item.place)
@@ -311,8 +354,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
     fun overwrite(item: Item, bytes: ByteArray) {
         val root = root(item.place)
         when {
-            root.remote -> remote(root).output(item.place.parts).use { it.write(bytes) }
-            root.smb -> smb(item.place).openOutputStream(false).use { it.write(bytes) }
+            root.network -> overwriteRemote(item, bytes)
             root.direct -> {
                 // Zapis przez plik tymczasowy: awaria w trakcie nie zostawi połowy treści.
                 val target = file(item.place)
@@ -322,6 +364,24 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
             }
             else -> (context.contentResolver.openOutputStream(item.localUri ?: document(item.place).uri, "wt") ?: error("Nie można zapisać pliku")).use { it.write(bytes) }
         }
+    }
+    /**
+     * Sieć: nadpisanie w miejscu zachowuje uprawnienia pliku na serwerze, ale zerwane połączenie ucięłoby treść.
+     * Dlatego najpierw obok trafia pełna kopia, usuwana dopiero po potwierdzeniu rozmiaru zapisanego pliku.
+     */
+    private fun overwriteRemote(item: Item, bytes: ByteArray) {
+        val root = root(item.place); val parent = item.place.parent()!!
+        val temp = ".${item.name}$PART"
+        // Brak prawa do tworzenia plików w folderze nie blokuje edycji istniejącego.
+        val backup = runCatching { probe(parent.child(temp))?.let(::delete); output(parent, temp, "application/octet-stream").use { it.write(bytes) } }.isSuccess
+        try {
+            if (root.remote) remote(root).output(item.place.parts).use { it.write(bytes) } else smb(item.place).openOutputStream(false).use { it.write(bytes) }
+            val size = probe(item.place)?.size
+            check(size == bytes.size.toLong()) { "Serwer zapisał $size z ${bytes.size} bajtów" }
+        } catch (e: Exception) {
+            throw IllegalStateException("Zapis nie powiódł się: ${e.message}." + if (backup) " Pełna treść jest w ukrytym pliku $temp w tym samym folderze." else "", e)
+        }
+        if (backup) runCatching { probe(parent.child(temp))?.let(::delete) }
     }
     /** Stan jednego elementu bez listowania folderu nadrzędnego; null – nie istnieje. */
     fun probe(place: Place): Item? {
@@ -378,7 +438,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         val staged = probe(parent.child(temp)) ?: error("Nie udało się zapisać $name")
         try { rename(staged, name) } catch (e: Exception) {
             // Część dostawców SAF nie obsługuje zmiany nazwy – wtedy kopia pod właściwą nazwą.
-            try { copy(staged, parent, name, { false }) { _, _ -> } }
+            try { copy(staged, parent, name, { false }, stage = false) { _, _ -> } }
             catch (_: Exception) { throw IllegalStateException("Nie udało się nadać nazwy $name. Nowa wersja jest w ukrytym pliku $temp w tym samym folderze.", e) }
             runCatching { delete(staged) }
         }
@@ -402,6 +462,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         require(bytes.take(8000).none { it == 0.toByte() }) { "To nie jest plik tekstowy" }
         return TextCoding.decode(bytes)
     }
+    private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
     fun hash(item: Item, algorithm: String, cancelled: () -> Boolean = { false }): String {
         val digest = MessageDigest.getInstance(algorithm)
         input(item).use { stream ->
@@ -412,7 +473,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
                 digest.update(buffer, 0, n)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return hex(digest.digest())
     }
     fun measure(items: List<Item>, cancelled: () -> Boolean = { false }): Measure {
         var files = 0; var folders = 0; var bytes = 0L
@@ -429,8 +490,12 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         items.forEach(::walk)
         return Measure(files, folders, bytes)
     }
-    /** Rekurencyjne wyszukiwanie po nazwie (bez rozróżniania wielkości liter, * jako dowolny ciąg). */
-    fun search(place: Place, query: String, cancelled: () -> Boolean, limit: Int = 1000, found: (Item) -> Unit) {
+    private fun contains(item: Item, text: String) = runCatching {
+        FileRules.isText(item) && item.size <= SEARCH_TEXT_LIMIT && readText(item, SEARCH_TEXT_LIMIT).text.contains(text, true)
+    }.getOrDefault(false)
+    /** Rekurencyjne wyszukiwanie po nazwie (bez rozróżniania wielkości liter, * jako dowolny ciąg), z opcjonalnym [filter]. */
+    fun search(place: Place, query: String, cancelled: () -> Boolean, limit: Int = 1000, filter: SearchFilter = SearchFilter(), found: (Item) -> Unit) {
+        val text = query.trim()
         val pattern = Regex(query.trim().split('*').joinToString(".*") { Regex.escape(it) }, RegexOption.IGNORE_CASE)
         var count = 0
         val queue = ArrayDeque(listOf(place))
@@ -439,7 +504,8 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
             val folder = queue.removeFirst()
             val children = runCatching { list(folder) }.getOrNull() ?: continue
             for (child in children) {
-                if (pattern.containsMatchIn(child.name)) { found(child); if (++count >= limit) return }
+                if (cancelled()) return
+                if (filter.accepts(child) && (pattern.containsMatchIn(child.name) || filter.content && text.isNotEmpty() && contains(child, text))) { found(child); if (++count >= limit) return }
                 if (child.directory && !child.hidden) queue.add(child.place)
             }
         }
@@ -490,7 +556,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
                 else -> error("W folderze docelowym istnieje już ${item.name}")
             }
             if (clip.move && name == item.name && fastMove(item, destination, name)) { counted(item.name, item.size.coerceAtLeast(0)); return@forEach }
-            copy(item, destination, name, cancelled, counted)
+            copy(item, destination, name, cancelled, progress = counted)
             if (clip.move) delete(item)
         }
     }
@@ -500,7 +566,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         val parent = target.place.parent()!!
         val temp = uniqueName(parent, ".${item.name.take(50).trimEnd { it.isHighSurrogate() }}$PART", false)
         val moved = move && fastMove(item, parent, temp)
-        if (!moved) copy(item, parent, temp, cancelled, progress)
+        if (!moved) copy(item, parent, temp, cancelled, progress = progress)
         try { discard(target) } catch (e: Exception) {
             val staged = item.copy(place = parent.child(temp), name = temp)
             if (moved) check(fastMove(staged, item.place.parent()!!, item.name)) { "Nie udało się zastąpić ${item.name}. Przenoszony element jest w ukrytym pliku $temp w folderze docelowym." }
@@ -537,7 +603,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
             val dest = target.child(child.name)
             val existing = probe(dest)
             when {
-                existing == null -> copy(child, target, child.name, cancelled, progress)
+                existing == null -> copy(child, target, child.name, cancelled, progress = progress)
                 existing.directory && child.directory -> merge(child, dest, cancelled, discard, progress)
                 else -> replaceExisting(child, existing, false, cancelled, discard, progress)
             }
@@ -594,7 +660,13 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         val toParts = b.path.trim('/').split('/') + destination.parts
         return fromParts.size <= toParts.size && fromParts.zip(toParts).all { it.first.equals(it.second, true) }
     }
-    private fun copy(item: Item, parent: Place, name: String, cancelled: () -> Boolean, progress: (String, Long) -> Unit) {
+    /** Sprawdzaj każdą kopię: po zapisie plik jest czytany z celu i porównywany sumą SHA-256. */
+    @Volatile var verify = false
+    /**
+     * [stage] – na serwer plik trafia pod nazwą roboczą i dostaje właściwą dopiero po pełnym zapisie,
+     * więc zerwane połączenie nie zostawia uciętego pliku, który wygląda na gotowy.
+     */
+    private fun copy(item: Item, parent: Place, name: String, cancelled: () -> Boolean, stage: Boolean = true, progress: (String, Long) -> Unit) {
         if (cancelled()) throw CancellationException("Anulowano transfer")
         val dest = parent.child(name)
         require(!exists(dest)) { "Plik już istnieje: $name" }
@@ -602,27 +674,77 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         try {
             if (item.directory) {
                 mkdir(parent, name); created = true
-                list(item.place).forEach { copy(it, dest, it.name, cancelled, progress) }
+                list(item.place).forEach { copy(it, dest, it.name, cancelled, progress = progress) }
             } else {
-                input(item).use { source ->
+                val staged = stage && root(parent).network && !name.endsWith(PART)
+                val written = if (staged) ".$name$PART" else name
+                if (staged) probe(parent.child(written))?.let(::delete)
+                val digest = if (verify) MessageDigest.getInstance("SHA-256") else null
+                try {
                     // Dostawcy SAF dopisują rozszerzenie pasujące do typu MIME, co zmieniłoby nazwę roboczą.
-                    output(parent, name, if (name.endsWith(PART)) "application/octet-stream" else item.mime).use { target ->
-                        created = true
-                        pump(source, target, item.name, cancelled, progress).also { total ->
-                            check(item.size <= 0 || total == item.size) { "Rozmiar źródła zmienił się podczas kopiowania: ${item.name}" }
-                        }
+                    output(parent, written, if (written.endsWith(PART)) "application/octet-stream" else item.mime).use { target ->
+                        created = !staged
+                        val sink = if (digest == null) target else java.security.DigestOutputStream(target, digest)
+                        val total = pumpResuming(item, sink, cancelled, progress)
+                        check(item.size <= 0 || total == item.size) { "Rozmiar źródła zmienił się podczas kopiowania: ${item.name}" }
                     }
+                    if (digest != null) {
+                        val copy = probe(parent.child(written)) ?: error("Nie udało się zapisać $name")
+                        check(hash(copy, "SHA-256", cancelled) == hex(digest.digest())) { "Kopia ${item.name} różni się od oryginału – usunięto ją. Spróbuj ponownie." }
+                    }
+                } catch (e: Throwable) {
+                    if (staged) runCatching { probe(parent.child(written))?.let(::delete) }
+                    throw e
                 }
-                if (root(parent).direct && item.modified > 0) file(dest).setLastModified(item.modified)
+                if (staged) { require(!exists(dest)) { "Plik już istnieje: $name" }; finish(parent, written, name) }
+                setModified(dest, item.modified)
             }
         } catch (e: Exception) {
             if (created) runCatching { delete(item.copy(place = dest, name = name)) }
             throw e
         }
     }
+    /**
+     * Przesyła treść [item]; po zerwaniu połączenia ze źródłem sieciowym łączy się ponownie i czyta dalej od
+     * miejsca przerwania, o ile plik na serwerze się nie zmienił.
+     */
+    private fun pumpResuming(item: Item, target: OutputStream, cancelled: () -> Boolean, progress: (String, Long) -> Unit): Long {
+        var total = 0L
+        val counted: (String, Long) -> Unit = { n, delta -> total += delta; progress(n, delta) }
+        if (!root(item.place).network) return input(item).use { pump(it, target, item.name, cancelled, counted) }
+        var attempt = 0; var last = 0L
+        while (true) {
+            var failure: Exception? = null
+            val source = try { input(item, total) } catch (e: Exception) { if (total == 0L || e is CancellationException) throw e; failure = e; null }
+            if (source != null) {
+                // Błąd zapisu nie jest zerwaniem źródła – ponowna próba niczego by nie dała.
+                val guarded = object : OutputStream() {
+                    override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+                    override fun write(b: ByteArray, off: Int, len: Int) { try { target.write(b, off, len) } catch (e: java.io.IOException) { throw WriteFailed(e) } }
+                }
+                try { pump(source, guarded, item.name, cancelled, counted) }
+                catch (e: WriteFailed) { runCatching { source.close() }; throw e.cause!! }
+                catch (e: java.io.IOException) { failure = e }
+                // FTP zgłasza zerwany transfer dopiero przy zamknięciu, więc o komplecie decyduje rozmiar.
+                try { source.close() } catch (e: java.io.IOException) { if (failure == null && total < item.size) failure = e }
+                if (failure == null && total < item.size) failure = java.io.IOException("Połączenie przerwano po $total z ${item.size} bajtów: ${item.name}")
+            }
+            if (failure == null) return total
+            if (item.size <= 0 || total >= item.size) throw failure
+            if (total > last) { attempt = 0; last = total }
+            if (++attempt > retryDelays.size) throw failure
+            var wait = retryDelays[attempt - 1]
+            while (wait > 0) { if (cancelled()) throw CancellationException("Anulowano transfer"); Thread.sleep(minOf(wait, 200L)); wait -= 200 }
+            val now = runCatching { probe(item.place) }.getOrNull()
+            check(now == null || now.size == item.size && now.modified == item.modified) { "Plik zmienił się na serwerze podczas kopiowania: ${item.name}" }
+        }
+    }
+    private class WriteFailed(cause: java.io.IOException) : RuntimeException(cause)
+    /** Przerwy przed kolejnymi próbami wznowienia (ms). */
+    internal var retryDelays = listOf(1000L, 3000L, 8000L)
     /** Kopiuje plik do lokalnego [target]; przerwane pobieranie nie zostawia niepełnego pliku. */
     fun download(item: Item, target: File, cancelled: () -> Boolean, progress: (String, Long) -> Unit) {
-        try { input(item).use { source -> target.outputStream().use { pump(source, it, item.name, cancelled, progress) } } }
+        try { target.outputStream().use { pumpResuming(item, it, cancelled, progress) } }
         catch (e: Throwable) { target.delete(); throw e }
     }
     private fun pump(source: InputStream, target: OutputStream, name: String, cancelled: () -> Boolean, progress: (String, Long) -> Unit): Long {
@@ -676,12 +798,13 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         input(item).use { block(ZipInputStream(it.buffered(), charset("IBM437"))) }
     }
     /** Rozpakowuje ZIP do nowego folderu obok archiwum. Chroni przed ścieżkami wychodzącymi poza cel. */
-    fun extract(item: Item, parent: Place, cancelled: () -> Boolean, progress: (String, Long) -> Unit): Place =
+    fun extract(item: Item, parent: Place, cancelled: () -> Boolean, accept: (String) -> Boolean = { true }, progress: (String, Long) -> Unit): Place =
         unpack(parent, item.name.substringBeforeLast('.').ifBlank { "Archiwum" }, cancelled, progress) { sink ->
             readZip(item) { zip ->
                 while (true) {
                     if (cancelled()) throw CancellationException("Anulowano")
                     val entry = zip.nextEntry ?: break
+                    if (!accept(entry.name)) continue
                     sink(entry.name, entry.isDirectory, entry.time, if (entry.isDirectory) null else zip)
                 }
             }
@@ -713,7 +836,7 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
                         target.parent()?.let(::ensure)
                         val name = if (exists(target)) uniqueName(target.parent()!!, clean.last(), false) else clean.last()
                         output(target.parent()!!, name, FileRules.mime(name)).use { pump(data, it, name, cancelled, progress) }
-                        if (root(folder).direct && time > 0) file(target.parent()!!.child(name)).setLastModified(time)
+                        setModified(target.parent()!!.child(name), time)
                     }
                 }
             }
@@ -731,6 +854,18 @@ class Files(private val context: Context, private val roots: () -> List<Root>) {
         finally { if (!ok) runCatching { probe(parent.child(unique))?.let(::delete) } }
         return parent.child(unique)
     }
-    private companion object { const val PART = ".ofp-part" }
+    companion object {
+        private const val PART = ".ofp-part"
+        private const val SEARCH_TEXT_LIMIT = 2 * 1024 * 1024
+        /** SMB 2.02–3.1.1. Podpisywanie wymuszone zrywa połączenie z serwerem, który nie potrafi potwierdzić pakietów (np. sesja gościa). */
+        fun smbProperties(connect: Int, response: Int, signing: Boolean) = Properties().apply {
+            setProperty("jcifs.smb.client.minVersion", "SMB202")
+            setProperty("jcifs.smb.client.maxVersion", "SMB311")
+            setProperty("jcifs.smb.client.connTimeout", "$connect")
+            setProperty("jcifs.smb.client.responseTimeout", "$response")
+            setProperty("jcifs.smb.client.signingPreferred", "true")
+            setProperty("jcifs.smb.client.signingEnforced", "$signing")
+        }
+    }
     fun copyStream(source: InputStream, target: OutputStream, name: String, cancelled: () -> Boolean, progress: (String, Long) -> Unit) = pump(source, target, name, cancelled, progress)
 }

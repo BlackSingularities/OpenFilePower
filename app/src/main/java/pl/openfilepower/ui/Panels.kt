@@ -3,6 +3,7 @@ package pl.openfilepower.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -128,18 +129,22 @@ import pl.openfilepower.*
             SwitchRow(Icons.Rounded.SwapVert, "Malejąco", null, vm.descending) { vm.updateDescending(it) }
         }
         Group("Pliki") {
-            SwitchRow(Icons.Rounded.DeleteOutline, "Usuwaj do kosza", "Pamięć wewnętrzna: pliki można przywrócić. Foldery SAF i NAS usuwane są trwale.", vm.useTrash, enabled = vm.access) { vm.updateTrash(it) }
+            SwitchRow(Icons.Rounded.DeleteOutline, "Usuwaj do kosza", "Pamięć wewnętrzna i karty SD: pliki można przywrócić. Foldery dodane przez system i NAS usuwane są trwale.", vm.useTrash, enabled = vm.access) { vm.updateTrash(it) }
+            Chips(Icons.Rounded.AutoDelete, "Opróżniaj kosz automatycznie", listOf(0, 7, 30, 90), vm.trashDays, { if (it == 0) "Nigdy" else "Po $it dniach" }) { vm.updateTrashDays(it) }
+            SwitchRow(Icons.Rounded.Verified, "Sprawdzaj kopie", "Po skopiowaniu porównuj plik z oryginałem (SHA-256); kopiowanie trwa dłużej", vm.verifyCopies) { vm.updateVerifyCopies(it) }
             ActionRow(Icons.Rounded.Delete, "Otwórz kosz") { close(); vm.openTrash() }
         }
         Group("Bezpieczeństwo") {
             val activity = context as? androidx.fragment.app.FragmentActivity
-            SwitchRow(Icons.Rounded.Lock, "Blokada aplikacji", "Odcisk palca, twarz lub PIN urządzenia po powrocie do aplikacji", vm.appLock) { on ->
-                if (!on) vm.updateAppLock(false)
+            SwitchRow(Icons.Rounded.Lock, "Blokada aplikacji", "Odcisk palca, twarz lub PIN urządzenia po powrocie do aplikacji; wyłącza też zrzuty ekranu", vm.appLock) { on ->
+                if (!on) { if (activity == null || !AppLock.available(activity)) vm.updateAppLock(false) else AppLock.authenticate(activity, "Wyłącz blokadę aplikacji", onError = { vm.error = it }) { vm.updateAppLock(false) } }
                 else if (activity != null) AppLock.authenticate(activity, "Włącz blokadę aplikacji", onError = { vm.error = it }) { vm.updateAppLock(true) }
             }
-            SwitchRow(Icons.Rounded.EnhancedEncryption, "Folder prywatny", "Ukryty przed innymi aplikacjami, galerią i komputerem; otwierany po uwierzytelnieniu", vm.vaultEnabled) { vm.updateVaultEnabled(it) }
+            SwitchRow(Icons.Rounded.EnhancedEncryption, "Folder prywatny", "Ukryty przed innymi aplikacjami, galerią i komputerem. Odinstalowanie aplikacji usuwa jego pliki – zrób wcześniej kopię zapasową.", vm.vaultEnabled) { vm.updateVaultEnabled(it) }
+            SwitchRow(Icons.Rounded.WrongLocation, "Usuwaj lokalizację ze zdjęć", "Udostępniane zdjęcia JPEG, PNG i WebP nie zawierają miejsca wykonania; oryginał bez zmian. Nie dotyczy filmów.", vm.stripLocation) { vm.updateStripLocation(it) }
             SwitchRow(Icons.Rounded.Apps, "Aplikacje w pasku", "Lista zainstalowanych aplikacji, kopie APK i odinstalowywanie", vm.appsEnabled) { vm.updateAppsEnabled(it) }
         }
+        BackupGroup(vm)
         Group("Pamięć i źródła") {
             ActionRow(if (vm.access) Icons.Rounded.VerifiedUser else Icons.Rounded.Security, if (vm.access) "Pełny dostęp do plików: włączony" else "Nadaj pełny dostęp do plików", if (vm.access) "Wszystkie foldery, kategorie, kosz i miejsce na dysku" else "Bez niego widać tylko foldery wybrane ręcznie", onClick = grantAccess)
             ActionRow(Icons.Rounded.CreateNewFolder, "Dodaj folder przez system", "Karta SD, USB lub folder chmury (SAF)") { close(); addFolder() }
@@ -166,6 +171,38 @@ import pl.openfilepower.*
             ActionRow(Icons.Rounded.Payments, "PayPal", "Wesprzyj rozwój przez PayPal") { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://paypal.me/AdamRedzikowski")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
         }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+/** Kopia ustawień, serwerów, par synchronizacji i folderu prywatnego w jednym zaszyfrowanym pliku. */
+@Composable private fun BackupGroup(vm: ExplorerModel) {
+    val activity = androidx.activity.compose.LocalActivity.current as? androidx.fragment.app.FragmentActivity
+    var dialog by remember { mutableStateOf<Boolean?>(null) } // true – tworzenie, false – przywracanie
+    var password by remember { mutableStateOf("") }; var repeated by remember { mutableStateOf("") }
+    var vault by remember { mutableStateOf(vm.vaultEnabled) }
+    val create = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip")) { uri -> uri?.let { vm.exportBackup(it, password, vault) }; password = ""; repeated = "" }
+    val restore = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri -> uri?.let { vm.importBackup(it, password) }; password = "" }
+    Group("Kopia zapasowa") {
+        ActionRow(Icons.Rounded.Backup, "Utwórz kopię", "Ustawienia, serwery z hasłami, pary synchronizacji i folder prywatny w pliku chronionym hasłem", enabled = !vm.busy) { dialog = true }
+        ActionRow(Icons.Rounded.SettingsBackupRestore, "Przywróć z kopii", "Dodaje brakujące elementy, niczego nie nadpisuje", enabled = !vm.busy) { dialog = false }
+    }
+    val creating = dialog ?: return
+    val valid = password.length >= Backup.MIN_PASSWORD && (!creating || password == repeated)
+    val cancel = { dialog = null; password = ""; repeated = "" }
+    DarkDialog(if (creating) "Utwórz kopię zapasową" else "Przywróć kopię zapasową", cancel, buttons = {
+        PillButton("Anuluj", primary = false, onClick = cancel)
+        PillButton("Wybierz plik", enabled = valid) {
+            val go = { dialog = null; if (creating) create.launch("OpenFilePower-kopia.zip") else restore.launch(arrayOf("*/*")) }
+            // Kopia zawiera hasła i prywatne pliki, więc wymaga tego samego potwierdzenia co ich otwarcie.
+            if (creating && activity != null && AppLock.available(activity)) AppLock.authenticate(activity, "Utwórz kopię zapasową", onError = { vm.error = it }) { go() } else go()
+        }
+    }) {
+        DarkField(password, { password = it }, "Hasło kopii (min. 8 znaków)", password = true, leading = Icons.Rounded.Key)
+        if (creating) {
+            DarkField(repeated, { repeated = it }, "Powtórz hasło", password = true, error = repeated.isNotEmpty() && repeated != password, leading = Icons.Rounded.Key)
+            if (vm.vaultEnabled) SwitchRow(Icons.Rounded.EnhancedEncryption, "Folder prywatny", "Dołącz pliki z folderu prywatnego", vault) { vault = it }
+            Text("Bez tego hasła kopii nie da się odczytać. Foldery dodane przez system trzeba na nowym telefonie wybrać ponownie.", color = Palette.TextDim, fontSize = 12.sp)
+        }
     }
 }
 
@@ -217,16 +254,18 @@ import pl.openfilepower.*
 }
 
 @Composable fun ArchiveDialog(vm: ExplorerModel, state: ArchiveState) {
+    var chosen by remember(state) { mutableStateOf(emptySet<String>()) }
     DarkDialog(state.item.name, { vm.archive = null }, buttons = {
         PillButton("Zamknij", primary = false) { vm.archive = null }
-        PillButton("Rozpakuj", icon = Icons.Rounded.Unarchive, enabled = !vm.busy) { vm.extract(state.item) }
+        PillButton(if (chosen.isEmpty()) "Rozpakuj" else "Rozpakuj zaznaczone (${chosen.size})", icon = Icons.Rounded.Unarchive, enabled = !vm.busy) { vm.extract(state.item, only = chosen.ifEmpty { null }) }
     }) {
         val files = state.entries.filterNot { it.first.endsWith('/') }
         Text("${files.size} plików · ${formatSize(files.sumOf { it.second.coerceAtLeast(0) })} po rozpakowaniu", color = Palette.TextDim, fontSize = 13.sp)
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Palette.Card).padding(vertical = 4.dp)) {
             state.entries.take(200).forEach { (name, size) ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (name.endsWith('/')) Icons.Rounded.Folder else Icons.Rounded.Description, null, Modifier.size(16.dp), tint = Palette.TextDim)
+                val picked = name in chosen
+                Row(Modifier.fillMaxWidth().background(if (picked) Palette.White.copy(alpha = 0.14f) else Color.Transparent).clickable { chosen = if (picked) chosen - name else chosen + name }.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(if (picked) Icons.Rounded.CheckCircle else if (name.endsWith('/')) Icons.Rounded.Folder else Icons.Rounded.Description, null, Modifier.size(16.dp), tint = Palette.TextDim)
                     Spacer(Modifier.width(8.dp))
                     RawText(name, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     if (!name.endsWith('/') && size >= 0) Text(formatSize(size), fontSize = 11.sp, color = Palette.TextDim)
@@ -234,25 +273,7 @@ import pl.openfilepower.*
             }
             if (state.entries.size > 200) Text("… i ${state.entries.size - 200} więcej", fontSize = 12.sp, color = Palette.TextDim, modifier = Modifier.padding(12.dp))
         }
-        Text("Archiwum zostanie rozpakowane do nowego folderu obok pliku.", color = Palette.TextFaint, fontSize = 11.sp)
-    }
-}
-
-@Composable fun NetworkDialog(dismiss: () -> Unit, submit: (String, String, String, String, String, String) -> Unit) {
-    var name by remember { mutableStateOf("") }; var host by remember { mutableStateOf("") }; var share by remember { mutableStateOf("") }
-    var user by remember { mutableStateOf("") }; var pass by remember { mutableStateOf("") }; var domain by remember { mutableStateOf("") }
-    DarkDialog("Połącz z NAS", dismiss, buttons = {
-        PillButton("Anuluj", primary = false, onClick = dismiss)
-        PillButton("Połącz", enabled = host.isNotBlank() && share.isNotBlank()) { submit(name.ifBlank { "$share na $host" }, host, share, user, pass, domain) }
-    }) {
-        Text("SMB 2 / 3 · urządzenia w sieci lokalnej lub przez VPN", color = Palette.TextDim, fontSize = 12.sp)
-        DarkField(host, { host = it.trim() }, "Serwer, np. 192.168.1.10", leading = Icons.Rounded.Dns)
-        DarkField(share, { share = it }, "Udział, np. Zdjecia", leading = Icons.Rounded.FolderShared)
-        DarkField(user, { user = it }, "Użytkownik", leading = Icons.Rounded.Person)
-        DarkField(pass, { pass = it }, "Hasło", password = true, leading = Icons.Rounded.Lock)
-        DarkField(domain, { domain = it }, "Domena (opcjonalnie)")
-        DarkField(name, { name = it }, "Nazwa połączenia (opcjonalnie)")
-        Text("Połączenie zostanie sprawdzone przed zapisaniem. Hasło jest szyfrowane kluczem Android Keystore.", color = Palette.TextFaint, fontSize = 11.sp)
+        Text("Rozpakowane pliki trafią do nowego folderu obok archiwum. Dotknij wpisów, aby rozpakować tylko wybrane.", color = Palette.TextFaint, fontSize = 11.sp)
     }
 }
 

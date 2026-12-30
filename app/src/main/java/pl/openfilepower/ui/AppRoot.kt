@@ -67,6 +67,12 @@ import pl.openfilepower.*
     val shortcut by ShortcutBus.place.collectAsState()
     val openSync by ShortcutBus.sync.collectAsState()
     LaunchedEffect(openSync) { if (openSync) { vm.openSync(); ShortcutBus.sync.value = false } }
+    val folderChanges = WifiShare.changes
+    LaunchedEffect(folderChanges) { if (folderChanges > 0 && vm.view == View.Browse) vm.refresh() }
+    // Z blokadą lub otwartym folderem prywatnym system nie pokazuje treści w ostatnich aplikacjach ani na zrzutach ekranu.
+    val window = androidx.activity.compose.LocalActivity.current?.window
+    val secure = vm.appLock || vm.vaultOpen
+    SideEffect { if (secure) window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) else window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
     LaunchedEffect(shortcut) { shortcut?.let { vm.openShortcut(it); ShortcutBus.place.value = null } }
     // Blokada: każda nowa blokada zamyka folder prywatny.
     val locked by AppLock.locked.collectAsState()
@@ -82,9 +88,10 @@ import pl.openfilepower.*
     }
 
     val overlay = vm.viewer != null || vm.editor != null
-    BackHandler(enabled = !overlay && (network || vm.syncDraft != null || vm.analysis != null || settings || phoneDetails || drawer || vm.view != View.Home || vm.selecting)) {
+    BackHandler(enabled = !overlay && (network || vm.editingRoot != null || vm.syncDraft != null || vm.analysis != null || settings || phoneDetails || drawer || vm.view != View.Home || vm.selecting)) {
         when {
             network -> network = false
+            vm.editingRoot != null -> vm.editingRoot = null
             vm.syncDraft != null -> vm.syncDraft = null
             vm.analysis != null -> vm.closeAnalysis()
             settings -> settings = false
@@ -144,7 +151,8 @@ import pl.openfilepower.*
         vm.syncDraft?.let { p -> PairEditor(vm, null, { vm.syncDraft = null }, initialLocal = p) }
         if (wifiPanel) { BackHandler { wifiPanel = false }; WifiServerPanel(vm) { wifiPanel = false } }
         if (remoteServer) { BackHandler { remoteServer = false }; RemotePanel(vm) { remoteServer = false } }
-        if (network) NetworkPanel(vm, { network = false }) { name, host, share, user, pass, domain -> vm.addNetwork(name, host, share, user, pass, domain); network = false }
+        if (network) NetworkPanel(vm) { network = false }
+        vm.editingRoot?.let { r -> key(r.id) { if (r.smb) NetworkPanel(vm, r) { vm.editingRoot = null } else RemotePanel(vm, r) { vm.editingRoot = null } } }
         // Właściwości z przeglądarki zdjęć zawsze jako panel nad nią – inaczej trzeba by ją zamknąć, by je zobaczyć.
         vm.viewer?.let { (images, index) -> ImageViewer(vm, images, index, { vm.viewer = null }) { item -> vm.inspect(item); phoneDetails = true } }
         vm.editor?.let { TextEditor(vm, it) { vm.editor = null } }
@@ -152,8 +160,10 @@ import pl.openfilepower.*
             BackHandler { phoneDetails = false }
             Panel("Właściwości", { phoneDetails = false }) { InspectorContent(vm) { phoneDetails = false } }
         }
-        if (locked) LockScreen()
+        if (locked) Box(Modifier.fillMaxSize().background(Palette.Ink))
     }
+    // Blokada jest osobnym oknem, bo menu i okna dialogowe leżą nad treścią aktywności i wystawałyby ponad zwykłą nakładkę.
+    if (locked) { LockScreen(); return }
 
     renaming?.let { items -> BatchRenameDialog(vm, items) { renaming = null } }
     if (newFolder) NameDialog("Nowy folder", "Nowy folder", "Utwórz", selectStem = false, dismiss = { newFolder = false }) { vm.mkdir(it); newFolder = false }
@@ -167,6 +177,7 @@ import pl.openfilepower.*
     vm.pendingPaste?.let { ConflictDialog(vm, it) }
     vm.archive?.let { ArchiveDialog(vm, it) }
     vm.passwordPrompt?.let { p -> PasswordDialog(p.item.name, p.wrong, { vm.passwordPrompt = null }) { vm.submitPassword(it) } }
+    vm.trustPrompt?.let { TrustDialog(vm, it) }
     vm.error?.let { ErrorDialog(it) { vm.error = null } }
 }
 
@@ -199,7 +210,7 @@ import pl.openfilepower.*
 }
 
 /** Ekran blokady: zasłania wszystko, dopóki użytkownik nie potwierdzi tożsamości. */
-@Composable private fun LockScreen() {
+@Composable internal fun LockScreen() {
     val activity = androidx.activity.compose.LocalActivity.current as? androidx.fragment.app.FragmentActivity
     var message by remember { mutableStateOf<String?>(null) }
     val unlock: () -> Unit = {
@@ -208,13 +219,14 @@ import pl.openfilepower.*
         else AppLock.locked.value = false
     }
     LaunchedEffect(Unit) { unlock() }
-    BackHandler { activity?.moveTaskToBack(true) }
-    Column(Modifier.fillMaxSize().background(Palette.Ink).pointerInput(Unit) { detectTapGestures { } }.windowInsetsPadding(WindowInsets.safeDrawing).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+    androidx.compose.ui.window.Dialog({ activity?.moveTaskToBack(true) }, androidx.compose.ui.window.DialogProperties(dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    Column(Modifier.fillMaxSize().background(Palette.Ink).windowInsetsPadding(WindowInsets.safeDrawing).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         androidx.compose.material3.Icon(Icons.Rounded.Lock, null, Modifier.size(56.dp), tint = Palette.White)
         Spacer(Modifier.height(16.dp))
         Text("Aplikacja zablokowana", fontSize = 20.sp, fontWeight = FontWeight.Bold)
         message?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Palette.TextDim, fontSize = 13.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
         Spacer(Modifier.height(20.dp))
         PillButton("Odblokuj", icon = Icons.Rounded.Fingerprint, onClick = unlock)
+    }
     }
 }

@@ -33,17 +33,24 @@ class Preferences(context: Context) {
     }
     fun roots(): List<Root> = runCatching {
         val array = JSONArray(prefs.getString("roots", "[]"))
-        (0 until array.length()).map { array.getJSONObject(it).run { Root(getString("id"), getString("name"), getString("address"), optString("user"), optString("domain"), decrypt(optString("secret"))) } }
+        (0 until array.length()).map { array.getJSONObject(it).run { Root(getString("id"), getString("name"), getString("address"), optString("user"), optString("domain"), decrypt(optString("secret")), decrypt(optString("key")), optBoolean("signing", false)) } }
     }.getOrDefault(emptyList())
     fun saveRoots(roots: List<Root>) {
         val array = JSONArray()
-        roots.forEach { array.put(JSONObject().put("id", it.id).put("name", it.name).put("address", it.address).put("user", it.user).put("domain", it.domain).put("secret", encrypt(it.password))) }
+        roots.forEach { array.put(JSONObject().put("id", it.id).put("name", it.name).put("address", it.address).put("user", it.user).put("domain", it.domain).put("secret", encrypt(it.password)).put("key", encrypt(it.key)).put("signing", it.signing)) }
         prefs.edit().putString("roots", array.toString()).apply()
     }
     private fun encode(place: Place) = JSONObject().put("root", place.root).put("parts", JSONArray(place.parts))
     private fun decode(o: JSONObject) = Place(o.getString("root"), o.getJSONArray("parts").let { a -> (0 until a.length()).map { a.getString(it) } })
     fun places(key: String): List<Place> = runCatching { JSONArray(prefs.getString(key, "[]")).let { a -> (0 until a.length()).map { decode(a.getJSONObject(it)) } } }.getOrDefault(emptyList())
     fun savePlaces(key: String, places: List<Place>) { prefs.edit().putString(key, JSONArray().also { a -> places.forEach { a.put(encode(it)) } }.toString()).apply() }
+    /** Ustawienia do kopii zapasowej: bez źródeł, kart i ulubionych, które zależą od telefonu. */
+    fun export(): Map<String, Any> = prefs.all.filterKeys { it !in PRIVATE }.filterValues { it is Boolean || it is String }.mapValues { it.value!! }
+    fun import(values: Map<String, Any>) {
+        val edit = prefs.edit()
+        values.filterKeys { it !in PRIVATE }.forEach { (k, v) -> when (v) { is Boolean -> edit.putBoolean(k, v); is String -> edit.putString(k, v) } }
+        edit.apply()
+    }
     var autoUpdate: Boolean
         get() = prefs.getBoolean("autoUpdate", true)
         set(value) { prefs.edit().putBoolean("autoUpdate", value).apply() }
@@ -51,4 +58,8 @@ class Preferences(context: Context) {
     fun setFlag(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()
     fun text(key: String, default: String) = prefs.getString(key, default) ?: default
     fun setText(key: String, value: String) = prefs.edit().putString(key, value).apply()
+    private companion object {
+        /** Blokada aplikacji nie wchodzi do kopii: na telefonie bez blokady ekranu nie dałoby się jej włączyć ani zdjąć. */
+        val PRIVATE = setOf("roots", "tabs", "favorites", "recentPlaces", "appLock", "syncSeen", "askedNotifications")
+    }
 }

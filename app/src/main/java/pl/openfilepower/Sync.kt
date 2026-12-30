@@ -29,6 +29,10 @@ data class SyncPair(
     val hidden: Boolean = false,
     val excludes: String = SyncFilter.DEFAULT,
     val trash: Boolean = true,
+    /** Automatycznie tylko w sieci bez limitu danych (Wi-Fi, Ethernet). Dotyczy par ze źródłem sieciowym. */
+    val wifiOnly: Boolean = true,
+    /** Automatycznie tylko podczas ładowania. */
+    val charging: Boolean = false,
 ) {
     val settings get() = SyncSettings(mode, policy, deletions, SyncFilter(hidden, excludes))
 }
@@ -132,29 +136,27 @@ class SyncStore(context: Context) {
         temp.writeText(text)
         if (!temp.renameTo(file)) { file.delete(); temp.renameTo(file) }
     }
-    private fun place(o: JSONObject) = Place(o.getString("root"), o.getJSONArray("parts").let { a -> (0 until a.length()).map { a.getString(it) } })
-    private fun place(p: Place) = JSONObject().put("root", p.root).put("parts", JSONArray(p.parts))
-
     @Synchronized fun pairs(): List<SyncPair> = runCatching {
         val a = JSONArray(File(dir, "pairs.json").readText())
-        (0 until a.length()).map { i ->
-            a.getJSONObject(i).run {
-                SyncPair(
-                    getString("id"), getString("name"), place(getJSONObject("local")), place(getJSONObject("remote")),
-                    runCatching { SyncMode.valueOf(getString("mode")) }.getOrDefault(SyncMode.TWO_WAY),
-                    runCatching { ConflictPolicy.valueOf(getString("policy")) }.getOrDefault(ConflictPolicy.ASK),
-                    optBoolean("deletions", true), optBoolean("auto", true), optBoolean("hidden", false), optString("excludes", SyncFilter.DEFAULT), optBoolean("trash", true),
-                )
-            }
-        }
+        (0 until a.length()).map { pair(a.getJSONObject(it)) }
     }.getOrDefault(emptyList())
     @Synchronized fun savePairs(pairs: List<SyncPair>) {
-        val a = JSONArray()
-        pairs.forEach { p ->
-            a.put(JSONObject().put("id", p.id).put("name", p.name).put("local", place(p.local)).put("remote", place(p.remote)).put("mode", p.mode.name).put("policy", p.policy.name)
-                .put("deletions", p.deletions).put("auto", p.auto).put("hidden", p.hidden).put("excludes", p.excludes).put("trash", p.trash))
+        write(File(dir, "pairs.json"), JSONArray(pairs.map(::json)).toString())
+    }
+    companion object {
+        private fun place(o: JSONObject) = Place(o.getString("root"), o.getJSONArray("parts").let { a -> (0 until a.length()).map { a.getString(it) } })
+        private fun place(p: Place) = JSONObject().put("root", p.root).put("parts", JSONArray(p.parts))
+        fun json(p: SyncPair): JSONObject = JSONObject().put("id", p.id).put("name", p.name).put("local", place(p.local)).put("remote", place(p.remote)).put("mode", p.mode.name).put("policy", p.policy.name)
+            .put("deletions", p.deletions).put("auto", p.auto).put("hidden", p.hidden).put("excludes", p.excludes).put("trash", p.trash).put("wifiOnly", p.wifiOnly).put("charging", p.charging)
+        fun pair(o: JSONObject): SyncPair = o.run {
+            SyncPair(
+                getString("id"), getString("name"), place(getJSONObject("local")), place(getJSONObject("remote")),
+                runCatching { SyncMode.valueOf(getString("mode")) }.getOrDefault(SyncMode.TWO_WAY),
+                runCatching { ConflictPolicy.valueOf(getString("policy")) }.getOrDefault(ConflictPolicy.ASK),
+                optBoolean("deletions", true), optBoolean("auto", true), optBoolean("hidden", false), optString("excludes", SyncFilter.DEFAULT), optBoolean("trash", true),
+                optBoolean("wifiOnly", true), optBoolean("charging", false),
+            )
         }
-        write(File(dir, "pairs.json"), a.toString())
     }
 
     private fun side(s: SideState?) = s?.let { JSONArray().put(if (it.directory) 1 else 0).put(it.size).put(it.modified) }
@@ -213,13 +215,23 @@ object SyncRunner {
     fun cancel(id: String) { cancelled += id }
 
     private fun files(context: Context) = Preferences(context).roots().let { roots -> Files(context) { roots } }
-    private fun discard(files: Files, pair: SyncPair): ((Item) -> Unit)? {
+    private fun discard(context: Context, files: Files, pair: SyncPair): ((Item) -> Unit)? {
         if (!pair.trash) return null
-        val trash = Trash()
+        val trash = Trash(context)
         return { item ->
             val root = files.root(item.place)
             if (root.direct && trash.supports(files.file(item.place))) trash.put(files.file(item.place)) else files.delete(item)
         }
+    }
+    /** Powód wstrzymania automatycznej synchronizacji pary (null – można). Ręczna nie ma tych ograniczeń. */
+    fun waiting(context: Context, pair: SyncPair, roots: List<Root>): String? {
+        val network = listOf(pair.local, pair.remote).any { p -> roots.firstOrNull { it.id == p.root }?.network == true }
+        return waiting(pair, network, { RemoteMedia.metered(context) }, { context.getSystemService(android.os.BatteryManager::class.java)?.isCharging == true })
+    }
+    internal fun waiting(pair: SyncPair, network: Boolean, metered: () -> Boolean, charging: () -> Boolean): String? = when {
+        pair.wifiOnly && network && metered() -> "Automatyczna synchronizacja czeka na Wi-Fi"
+        pair.charging && !charging() -> "Automatyczna synchronizacja czeka na ładowanie"
+        else -> null
     }
     /** Czy oba foldery pary są teraz osiągalne (NAS w sieci, USB podłączone). */
     fun reachable(files: Files, place: Place): Boolean = runCatching { files.root(place); if (place.parts.isEmpty()) { files.list(place); true } else files.probe(place)?.directory == true }.getOrDefault(false)
@@ -247,7 +259,7 @@ object SyncRunner {
                     state = state.copy(lastAttempt = now, message = "Folder na telefonie jest niedostępny")
                     return@withLock SyncRun(now, 0, trigger, failure = state.message)
                 }
-                val local = FilesSide(files, pair.local, discard(files, pair))
+                val local = FilesSide(files, pair.local, discard(context, files, pair))
                 if (!reachable(files, pair.remote)) {
                     // Pliki na telefonie są dalej dostępne; zapamiętujemy, ile zmian czeka na wysłanie.
                     val pending = runCatching { SideChanges.of(local.scan(pair.settings.filter) { false }, state.base, SyncSideId.LOCAL) }.getOrNull()
@@ -335,6 +347,11 @@ class SyncController(private val context: Context, private val scope: CoroutineS
         SyncWorker.schedule(context, pairs.any { it.auto })
         reload()
     }
+    /** Serwer dostał inny adres: zapamiętany stan opisuje poprzedni, a użyty z nowym mógłby wyglądać jak usunięcie plików. */
+    fun forgetState(root: String) {
+        pairs.filter { it.local.root == root || it.remote.root == root }.forEach { store.saveState(it.id, SyncState()) }
+        reload()
+    }
     fun remove(pair: SyncPair) {
         SyncRunner.cancel(pair.id)
         pairs = pairs - pair; store.savePairs(pairs); store.remove(pair.id)
@@ -346,12 +363,13 @@ class SyncController(private val context: Context, private val scope: CoroutineS
         if (pair.id in running) return
         preview = null
         scope.launch {
-            TransferService.start(context, "Synchronizacja ${pair.name}")
+            val title = "Synchronizacja ${pair.name}"
+            TransferService.start(context, title)
             try {
                 val run = SyncRunner.run(context, pair, trigger, resolutions, force)
                 notice("${pair.name}: ${run.summary()}")
             } catch (e: CancellationException) { notice("Synchronizacja przerwana – dokończy się następnym razem") }
-            finally { TransferService.stop(context) }
+            finally { TransferService.stop(context, title) }
         }
     }
     fun cancel(pair: SyncPair) = SyncRunner.cancel(pair.id)
@@ -362,7 +380,8 @@ class SyncController(private val context: Context, private val scope: CoroutineS
         if (throttle && now - lastAuto < 120_000) return
         lastAuto = now
         scope.launch {
-            for (pair in pairs.filter { it.auto && states[it.id]?.guard == null }) {
+            val roots = withContext(Dispatchers.IO) { Preferences(context).roots() }
+            for (pair in pairs.filter { it.auto && states[it.id]?.guard == null && SyncRunner.waiting(context, it, roots) == null }) {
                 runCatching { SyncRunner.run(context, pair, trigger) }.onSuccess { run ->
                     if (run.failure == null && (run.changes > 0 || run.conflicts > 0)) notice("${pair.name}: ${run.summary()}")
                 }

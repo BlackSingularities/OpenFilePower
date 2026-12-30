@@ -191,7 +191,7 @@ private fun analyze(bitmap: Bitmap): Analysis {
                         Box(Modifier.size(52.dp).clip(RoundedCornerShape(8.dp)).background(Palette.PanelHigh)
                             .then(if (index == pager.currentPage) Modifier.border(2.dp, Palette.White, RoundedCornerShape(8.dp)) else Modifier)
                             .clickable { scope.launch { pager.scrollToPage(index) } }) {
-                            AsyncImage(item.imageModel(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            AsyncImage(item.imageModel(thumbnail = true), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                             if (FileRules.isVideo(item)) Icon(Icons.Rounded.PlayArrow, null, Modifier.align(Alignment.Center).size(18.dp), tint = Color.White)
                         }
                     }
@@ -264,12 +264,12 @@ private fun analyze(bitmap: Bitmap): Analysis {
 /** Strona filmu: miniatura z przyciskiem odtwarzania, po dotknięciu – odtwarzacz z kontrolkami systemu. */
 @Composable private fun VideoPage(item: Item, playing: Boolean, play: () -> Unit, toggleChrome: () -> Unit) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        if (playing && item.localUri != null) {
+        if (playing) {
             AndroidView(factory = { ctx ->
                 VideoView(ctx).apply {
                     val controller = MediaController(ctx).also { it.setAnchorView(this) }
                     setMediaController(controller)
-                    setVideoURI(item.localUri)
+                    setVideoURI(item.localUri ?: RemoteMedia.stream(item))
                     setOnPreparedListener { start(); controller.show(2500) }
                 }
             }, modifier = Modifier.fillMaxSize(), onRelease = { it.stopPlayback() })

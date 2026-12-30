@@ -130,6 +130,7 @@ import pl.openfilepower.*
                 Status(if (state.message == null) Icons.Rounded.CloudDone else Icons.Rounded.ErrorOutline,
                     if (state.lastSuccess > 0) "Zsynchronizowano ${formatShortDate(state.lastSuccess)}" + (last?.let { " · ${it.summary()}" } ?: "") else "Jeszcze nie synchronizowano – zacznij od podglądu zmian")
                 state.message?.let { Status(Icons.Rounded.Info, it, Palette.TextDim) }
+                if (pair.auto) SyncRunner.waiting(androidx.compose.ui.platform.LocalContext.current, pair, vm.roots)?.let { Status(Icons.Rounded.HourglassEmpty, it, Palette.TextDim) }
             }
         }
         if (state.conflicts.isNotEmpty()) {
@@ -176,6 +177,8 @@ import pl.openfilepower.*
     var policy by remember { mutableStateOf(existing?.policy ?: ConflictPolicy.ASK) }
     var deletions by remember { mutableStateOf(existing?.deletions ?: true) }
     var auto by remember { mutableStateOf(existing?.auto ?: true) }
+    var wifiOnly by remember { mutableStateOf(existing?.wifiOnly ?: true) }
+    var charging by remember { mutableStateOf(existing?.charging ?: false) }
     var hidden by remember { mutableStateOf(existing?.hidden ?: false) }
     var trash by remember { mutableStateOf(existing?.trash ?: true) }
     var excludes by remember { mutableStateOf(existing?.excludes ?: SyncFilter.DEFAULT) }
@@ -200,6 +203,10 @@ import pl.openfilepower.*
         }
         Group("Zachowanie") {
             SwitchRow(Icons.Rounded.Autorenew, "Automatycznie", "Przy otwarciu aplikacji, po połączeniu z siecią i w tle co ~15 min", auto) { auto = it }
+            if (auto) {
+                SwitchRow(Icons.Rounded.Wifi, "Tylko przez Wi-Fi", "Automatycznie tylko w sieci bez limitu danych; nie dotyczy karty SD i USB", wifiOnly) { wifiOnly = it }
+                SwitchRow(Icons.Rounded.BatteryChargingFull, "Tylko podczas ładowania", "Automatyczna synchronizacja nie zużywa baterii", charging) { charging = it }
+            }
             SwitchRow(Icons.Rounded.DeleteSweep, "Przenoś usuwanie", "Plik usunięty po jednej stronie znika też z drugiej", deletions) { deletions = it }
             SwitchRow(Icons.Rounded.RestoreFromTrash, "Kosz dla plików z telefonu", "Nadpisane i usunięte przez synchronizację pliki z pamięci telefonu trafiają do kosza", trash) { trash = it }
             SwitchRow(Icons.Rounded.Visibility, "Ukryte pliki", "Synchronizuj pliki i foldery zaczynające się od kropki", hidden) { hidden = it }
@@ -210,7 +217,7 @@ import pl.openfilepower.*
             PillButton("Anuluj", primary = false, onClick = close)
             PillButton("Zapisz", enabled = local != null && remote != null && name.isNotBlank(), icon = Icons.Rounded.Check) {
                 runCatching {
-                    vm.sync.save((existing ?: SyncPair(name = name, local = local!!, remote = remote!!)).copy(name = name.trim(), local = local!!, remote = remote!!, mode = mode, policy = policy, deletions = deletions, auto = auto, hidden = hidden, excludes = excludes, trash = trash))
+                    vm.sync.save((existing ?: SyncPair(name = name, local = local!!, remote = remote!!)).copy(name = name.trim(), local = local!!, remote = remote!!, mode = mode, policy = policy, deletions = deletions, auto = auto, hidden = hidden, excludes = excludes, trash = trash, wifiOnly = wifiOnly, charging = charging))
                 }.onSuccess { close() }.onFailure { vm.error = it.message }
             }
         }

@@ -31,7 +31,8 @@ data class RemoteEntry(val name: String, val directory: Boolean, val size: Long,
 interface RemoteFs : Closeable {
     fun list(path: List<String>): List<RemoteEntry>
     fun stat(path: List<String>): RemoteEntry?
-    fun input(path: List<String>): InputStream
+    /** Treść pliku od bajtu [offset] (wznawianie pobierania, przewijanie filmu). */
+    fun input(path: List<String>, offset: Long = 0): InputStream
     /** Nowy plik do zapisu (nadpisuje, jeśli istnieje – sprawdzanie konfliktów robi wywołujący). */
     fun output(path: List<String>): OutputStream
     fun mkdir(path: List<String>)
@@ -61,24 +62,13 @@ data class RemoteAddress(val protocol: RemoteProtocol, val host: String, val por
     }
 }
 
-/** Zapamiętane odciski kluczy serwerów SFTP („host:port” → odcisk). */
-interface HostKeys {
-    fun known(server: String): String?
-    fun remember(server: String, fingerprint: String)
-}
-
 object RemoteConnections {
-    private fun hostKeys(context: Context) = object : HostKeys {
-        private val prefs = context.getSharedPreferences("hostkeys", Context.MODE_PRIVATE)
-        override fun known(server: String) = prefs.getString(server, null)
-        override fun remember(server: String, fingerprint: String) { prefs.edit().putString(server, fingerprint).apply() }
-    }
     fun open(context: Context, root: Root): RemoteFs {
         val a = RemoteAddress.parse(root.address)
         return when (a.protocol) {
-            RemoteProtocol.SFTP -> SftpFs(hostKeys(context), a, root.user, root.password)
-            RemoteProtocol.FTP, RemoteProtocol.FTPS -> FtpFs(a, root.user, root.password)
-            RemoteProtocol.WEBDAV, RemoteProtocol.WEBDAVS -> WebDavFs(a, root.user, root.password)
+            RemoteProtocol.SFTP -> SftpFs(SavedHostKeys(context), a, root.user, root.password, root.key)
+            RemoteProtocol.FTP, RemoteProtocol.FTPS -> FtpFs(a, root.user, root.password, SavedHostKeys(context))
+            RemoteProtocol.WEBDAV, RemoteProtocol.WEBDAVS -> WebDavFs(a, root.user, root.password, SavedHostKeys(context))
         }
     }
 }
@@ -88,10 +78,11 @@ private fun join(base: List<String>, path: List<String>) = "/" + (base + path).j
 // ——— SFTP (JSch) ———
 
 /**
- * SFTP z zaufaniem przy pierwszym połączeniu: odcisk klucza serwera zapisywany jest przy pierwszym
- * połączeniu, a jego zmiana przerywa połączenie (ochrona przed podszyciem się pod serwer).
+ * SFTP z hasłem lub kluczem prywatnym ([privateKey]; [password] jest wtedy hasłem klucza). Klucz serwera
+ * jest sprawdzany podczas uzgadniania połączenia, czyli przed logowaniem: nieznany lub zmieniony kończy się
+ * [UntrustedServer], a hasło nie trafia do obcego serwera.
  */
-class SftpFs(private val hostKeys: HostKeys, private val a: RemoteAddress, private val user: String, private val password: String) : RemoteFs {
+class SftpFs(private val hostKeys: HostKeys, private val a: RemoteAddress, private val user: String, private val password: String, private val privateKey: String = "") : RemoteFs {
     private val jsch = com.jcraft.jsch.JSch()
     private var session: com.jcraft.jsch.Session? = null
     private var channel: com.jcraft.jsch.ChannelSftp? = null
@@ -99,18 +90,58 @@ class SftpFs(private val hostKeys: HostKeys, private val a: RemoteAddress, priva
     @Synchronized private fun session(): com.jcraft.jsch.Session {
         session?.takeIf { it.isConnected }?.let { return it }
         val s = jsch.getSession(user.ifBlank { "anonymous" }, a.host, a.port)
-        s.setPassword(password)
-        s.setConfig("StrictHostKeyChecking", "no")
-        s.setConfig("PreferredAuthentications", "password,keyboard-interactive")
+        val check = ServerCheck()
+        s.hostKeyRepository = check
+        s.setConfig("StrictHostKeyChecking", "yes")
+        // Ed25519 na końcu: serwery z kilkoma kluczami podają dalej ten, którego odcisk już zapamiętano.
+        s.setConfig("server_host_key", "ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256,ssh-ed25519")
+        if (privateKey.isBlank()) {
+            s.setPassword(password)
+            s.setConfig("PreferredAuthentications", "password,keyboard-interactive")
+        } else {
+            jsch.removeAllIdentity()
+            val phrase = password.ifEmpty { null }?.toByteArray()
+            try {
+                // JSch po cichu pomija klucz, którego nie odszyfrował – sprawdzamy to sami, by podać właściwą przyczynę.
+                com.jcraft.jsch.KeyPair.load(jsch, privateKey.toByteArray(), null).let { if (it.isEncrypted && !it.decrypt(phrase)) throw com.jcraft.jsch.JSchException("hasło klucza") }
+                jsch.addIdentity("klucz", privateKey.toByteArray(), null, phrase)
+            } catch (e: com.jcraft.jsch.JSchException) { throw IOException("Nie można odczytać klucza prywatnego – sprawdź plik i hasło klucza", e) }
+            s.setConfig("PreferredAuthentications", "publickey")
+        }
         s.timeout = 15000
-        s.connect(15000)
-        val key = "${a.host}:${a.port}"
-        val fingerprint = s.hostKey.getFingerPrint(jsch)
-        val known = hostKeys.known(key)
-        if (known != null && known != fingerprint) { s.disconnect(); error("Klucz serwera ${a.host} zmienił się ($fingerprint). Połączenie przerwane – usuń i dodaj serwer ponownie, jeśli zmiana jest zamierzona.") }
-        if (known == null) hostKeys.remember(key, fingerprint)
+        try { s.connect(15000) } catch (e: com.jcraft.jsch.JSchException) {
+            check.rejected?.let { throw it }
+            if (e.message.orEmpty().startsWith("Auth ")) throw IOException(if (privateKey.isBlank()) "Nieprawidłowy login lub hasło SFTP" else "Serwer nie przyjął klucza – sprawdź użytkownika, klucz i hasło klucza", e)
+            throw e
+        }
         session = s
         return s
+    }
+    /** Porównuje klucz serwera z zapamiętanym odciskiem. */
+    private inner class ServerCheck : com.jcraft.jsch.HostKeyRepository {
+        var rejected: UntrustedServer? = null
+        override fun check(host: String, key: ByteArray): Int {
+            val server = "${a.host}:${a.port}"
+            val fingerprint = com.jcraft.jsch.HostKey(a.host, key).getFingerPrint(jsch)
+            val known = hostKeys.known(server)
+            if (known == fingerprint) return com.jcraft.jsch.HostKeyRepository.OK
+            rejected = UntrustedServer(server, a.host, fingerprint, known != null)
+            return if (known == null) com.jcraft.jsch.HostKeyRepository.NOT_INCLUDED else com.jcraft.jsch.HostKeyRepository.CHANGED
+        }
+        override fun add(hostkey: com.jcraft.jsch.HostKey, ui: com.jcraft.jsch.UserInfo?) {}
+        override fun remove(host: String?, type: String?) {}
+        override fun remove(host: String?, type: String?, key: ByteArray?) {}
+        override fun getKnownHostsRepositoryID() = "OpenFilePower"
+        override fun getHostKey(): Array<com.jcraft.jsch.HostKey> = emptyArray()
+        override fun getHostKey(host: String?, type: String?): Array<com.jcraft.jsch.HostKey> = emptyArray()
+    }
+    private companion object {
+        init {
+            // Android nie ma Ed25519 i X25519 z Javy 11/15, z których JSch korzysta domyślnie – bierzemy je z Bouncy Castle.
+            val bc = "com.jcraft.jsch.bc."
+            mapOf("ssh-ed25519" to "SignatureEd25519", "keypairgen.eddsa" to "KeyPairGenEdDSA", "keypairgen_fromprivate.eddsa" to "KeyPairGenEdDSA", "xdh" to "XDH")
+                .forEach { (name, type) -> com.jcraft.jsch.JSch.setConfig(name, bc + type) }
+        }
     }
     private fun newChannel() = (session().openChannel("sftp") as com.jcraft.jsch.ChannelSftp).apply { connect(15000) }
     @Synchronized private fun <T> sftp(block: (com.jcraft.jsch.ChannelSftp) -> T): T {
@@ -132,9 +163,10 @@ class SftpFs(private val hostKeys: HostKeys, private val a: RemoteAddress, priva
         sftp { c -> c.stat(exact(path)).let { RemoteEntry(path.lastOrNull() ?: "", it.isDir, it.size, it.mTime * 1000L) } }
     } catch (e: Exception) { if (missing(e)) null else throw e }
     // Strumienie dostają własny kanał – kopiowanie między dwoma plikiem na tym samym serwerze działa równolegle.
-    override fun input(path: List<String>): InputStream {
+    override fun input(path: List<String>, offset: Long): InputStream {
         val c = newChannel()
-        return object : FilterInputStream(c.get(exact(path))) { override fun close() { try { super.close() } finally { c.disconnect() } } }
+        val stream = try { c.get(exact(path), null as com.jcraft.jsch.SftpProgressMonitor?, offset) } catch (e: Exception) { c.disconnect(); throw e }
+        return object : FilterInputStream(stream) { override fun close() { try { super.close() } finally { c.disconnect() } } }
     }
     override fun output(path: List<String>): OutputStream {
         val c = newChannel()
@@ -157,20 +189,23 @@ class SftpFs(private val hostKeys: HostKeys, private val a: RemoteAddress, priva
 
 // ——— FTP / FTPS (Apache Commons Net) ———
 
-class FtpFs(private val a: RemoteAddress, private val user: String, private val password: String) : RemoteFs {
+class FtpFs(private val a: RemoteAddress, private val user: String, private val password: String, private val hostKeys: HostKeys) : RemoteFs {
     private var shared: org.apache.commons.net.ftp.FTPClient? = null
     private fun connect(): org.apache.commons.net.ftp.FTPClient {
-        val client = if (a.protocol == RemoteProtocol.FTPS) org.apache.commons.net.ftp.FTPSClient(false) else org.apache.commons.net.ftp.FTPClient()
+        val client = if (a.protocol == RemoteProtocol.FTPS) secure() else org.apache.commons.net.ftp.FTPClient()
         client.controlEncoding = "UTF-8"
         client.connectTimeout = 15000
         client.setDataTimeout(java.time.Duration.ofSeconds(30))
-        client.connect(a.host, a.port)
+        client.connect(a.host.removePrefix("[").removeSuffix("]"), a.port)
         if (!org.apache.commons.net.ftp.FTPReply.isPositiveCompletion(client.replyCode)) { client.disconnect(); error("Serwer FTP odrzucił połączenie: ${client.replyString}") }
         if (client is org.apache.commons.net.ftp.FTPSClient) { client.execPBSZ(0); client.execPROT("P") }
         if (!client.login(user.ifBlank { "anonymous" }, if (user.isBlank()) "anonymous@" else password)) { client.disconnect(); error("Nieprawidłowy login lub hasło FTP") }
         client.enterLocalPassiveMode()
         client.setFileType(org.apache.commons.net.ftp.FTP.BINARY_FILE_TYPE)
         return client
+    }
+    private fun secure() = ServerTls(hostKeys, a.host, a.port).let { tls ->
+        org.apache.commons.net.ftp.FTPSClient(false).apply { trustManager = tls.trustManager; hostnameVerifier = tls.hostnameVerifier }
     }
     @Synchronized private fun <T> ftp(block: (org.apache.commons.net.ftp.FTPClient) -> T): T {
         val c = shared?.takeIf { it.isConnected && runCatching { it.sendNoOp() }.getOrDefault(false) } ?: connect().also { shared = it }
@@ -200,8 +235,9 @@ class FtpFs(private val a: RemoteAddress, private val user: String, private val 
         return siblings.firstOrNull { it.name == path.last() }
     }
     // Transfer danych blokuje połączenie sterujące, więc każdy strumień ma własne połączenie.
-    override fun input(path: List<String>): InputStream {
+    override fun input(path: List<String>, offset: Long): InputStream {
         val c = connect()
+        if (offset > 0) c.restartOffset = offset
         val stream = c.retrieveFileStream(full(path)) ?: run { val m = c.replyString; c.disconnect(); throw IOException("Nie można pobrać: $m") }
         return object : FilterInputStream(stream) { override fun close() { try { super.close(); c.completePendingCommand() } finally { runCatching { c.logout() }; runCatching { c.disconnect() } } } }
     }
@@ -231,9 +267,10 @@ class FtpFs(private val a: RemoteAddress, private val user: String, private val 
 // ——— WebDAV (OkHttp) ———
 
 /** WebDAV, np. Nextcloud (…/remote.php/dav/files/użytkownik), Synology, QNAP, Apache mod_dav. */
-class WebDavFs(private val a: RemoteAddress, user: String, password: String) : RemoteFs {
+class WebDavFs(private val a: RemoteAddress, user: String, password: String, hostKeys: HostKeys) : RemoteFs {
     private val auth = if (user.isNotBlank()) Credentials.basic(user, password, Charsets.UTF_8) else null
-    private val http = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS).followRedirects(false).build()
+    private val http = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS).followRedirects(false)
+        .apply { if (a.protocol == RemoteProtocol.WEBDAVS) ServerTls(hostKeys, a.host, a.port).let { sslSocketFactory(it.socketFactory, it.trustManager); hostnameVerifier(it.hostnameVerifier) } }.build()
     private val origin = (if (a.protocol == RemoteProtocol.WEBDAVS) "https" else "http") + "://" + a.host + if (a.port == a.protocol.port) "" else ":${a.port}"
     private fun encode(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
     private fun url(p: List<String>, directory: Boolean = false) = origin + "/" + (a.base + p).joinToString("/") { encode(it) } + if (directory && (a.base + p).isNotEmpty()) "/" else ""
@@ -258,6 +295,7 @@ class WebDavFs(private val a: RemoteAddress, user: String, password: String) : R
         val result = mutableListOf<Pair<String, RemoteEntry>>()
         var href = ""; var dir = false; var size = 0L; var modified = 0L; var tag = ""
         val dates = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+        var complete = false
         while (parser.next() != XmlPullParser.END_DOCUMENT) {
             when (parser.eventType) {
                 XmlPullParser.START_TAG -> {
@@ -277,10 +315,13 @@ class WebDavFs(private val a: RemoteAddress, user: String, password: String) : R
                         val name = path.trimEnd('/').substringAfterLast('/')
                         result += path.trimEnd('/') to RemoteEntry(name, dir, if (dir) 0 else size, modified)
                     }
+                    if (parser.name == "multistatus") complete = true
                     tag = ""
                 }
             }
         }
+        // Pusta lub ucięta odpowiedź to nie pusty folder – synchronizacja uznałaby pliki za usunięte.
+        if (!complete) throw IOException("Serwer WebDAV zwrócił niepełną odpowiedź")
         return result
     }
     override fun list(path: List<String>): List<RemoteEntry> {
@@ -289,8 +330,10 @@ class WebDavFs(private val a: RemoteAddress, user: String, password: String) : R
         return all.filter { it.first.trimEnd('/') != self.trimEnd('/') }.map { it.second }
     }
     override fun stat(path: List<String>): RemoteEntry? = propfind(path, "0")?.firstOrNull()?.second?.copy(name = path.lastOrNull() ?: "")
-    override fun input(path: List<String>): InputStream {
-        val response = execute(request(url(path)).get().build())
+    override fun input(path: List<String>, offset: Long): InputStream {
+        val response = execute(request(url(path)).apply { if (offset > 0) header("Range", "bytes=$offset-") }.get().build())
+        // Serwer bez obsługi zakresów odsyła całość kodem 200 – pomijamy początek sami.
+        if (offset > 0 && response.code != 206) try { response.body!!.source().skip(offset) } catch (e: IOException) { response.close(); throw e }
         return object : FilterInputStream(response.body!!.byteStream()) { override fun close() { try { super.close() } finally { response.close() } } }
     }
     /** PUT strumieniowo: dane płyną przez potok do zapytania wysyłanego w osobnym wątku. */

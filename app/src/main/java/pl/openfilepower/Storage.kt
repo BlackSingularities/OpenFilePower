@@ -112,37 +112,75 @@ class MediaIndex(private val context: Context) {
     }
 }
 
-data class TrashEntry(val id: String, val name: String, val original: String, val deleted: Long, val size: Long, val directory: Boolean)
+data class TrashEntry(val id: String, val name: String, val original: String, val deleted: Long, val size: Long, val directory: Boolean, val base: String = "")
 
 /**
- * Kosz dla pamięci z pełnym dostępem: elementy przenoszone są (bez kopiowania) do ukrytego folderu
- * na tym samym nośniku i można je przywrócić. Dla SAF i SMB usuwanie jest trwałe.
+ * Kosz wszystkich nośników z pełnym dostępem: każdy (pamięć wewnętrzna, karta SD, USB) ma własny ukryty folder,
+ * więc usuwanie jest natychmiastowe i nie kopiuje danych między nośnikami.
  */
-class Trash(private val base: File = File(Environment.getExternalStorageDirectory(), FOLDER)) {
+class Trash(private val volumes: () -> List<File>) {
+    constructor(context: Context) : this({ if (StorageAccess.granted(context)) StorageAccess.volumes(context).map { File(it.path) } else emptyList() })
+    private fun bins() = volumes().map { VolumeTrash(File(it, FOLDER)) }
+    private fun bin(entry: TrashEntry) = VolumeTrash(File(entry.base))
+    fun supports(file: File) = bins().any { it.supports(file) }
+    fun entries(): List<TrashEntry> = synchronized(LOCK) { bins().flatMap { it.entries() } }
+    fun put(file: File): TrashEntry = synchronized(LOCK) { (bins().filter { it.supports(file) }.maxByOrNull { it.depth } ?: error("Kosz nie obsługuje tego nośnika")).put(file) }
+    fun restore(entry: TrashEntry): File = synchronized(LOCK) { bin(entry).restore(entry) }
+    fun remove(entry: TrashEntry) = synchronized(LOCK) { bin(entry).remove(entry) }
+    fun empty() = synchronized(LOCK) { bins().forEach { it.empty() } }
+    /** Usuwa trwale elementy starsze niż [days] dni; 0 – nigdy. Zwraca ich liczbę. */
+    fun purge(days: Int, now: Long = System.currentTimeMillis()): Int = synchronized(LOCK) {
+        if (days <= 0) return 0
+        val old = entries().filter { it.deleted in 1 until now - days * 86_400_000L }
+        old.forEach { bin(it).remove(it) }
+        old.size
+    }
+    companion object {
+        const val FOLDER = ".OpenFilePowerKosz"
+        /** Interfejs i synchronizacja w tle mają osobne obiekty kosza, ale ten sam indeks na dysku. */
+        private val LOCK = Any()
+    }
+}
+
+/** Kosz jednego nośnika: ukryty folder [base] z indeksem i podfolderem na każdy element. */
+private class VolumeTrash(private val base: File) {
     private val index get() = File(base, "index.json")
-    fun supports(file: File) = file.path.startsWith(base.parentFile!!.path + "/") && !file.path.startsWith(base.path)
-    @Synchronized fun entries(): List<TrashEntry> = runCatching {
-        val a = JSONArray(index.readText())
-        (0 until a.length()).map { a.getJSONObject(it).run { TrashEntry(getString("id"), getString("name"), getString("original"), getLong("deleted"), optLong("size"), optBoolean("directory")) } }
-            .filter { File(base, it.id).exists() }
-    }.getOrDefault(emptyList())
-    @Synchronized private fun save(list: List<TrashEntry>) {
+    val depth get() = base.path.length
+    fun supports(file: File) = file.path.startsWith(base.parentFile!!.path.trimEnd(File.separatorChar) + File.separator) && file != base && !file.path.startsWith(base.path + File.separator)
+    fun entries(): List<TrashEntry> {
+        val saved = runCatching {
+            val a = JSONArray(index.readText())
+            (0 until a.length()).map { a.getJSONObject(it).run { TrashEntry(getString("id"), getString("name"), getString("original"), getLong("deleted"), optLong("size"), optBoolean("directory"), base.path) } }
+        }.getOrDefault(emptyList()).filter { File(File(base, it.id), it.name).exists() }
+        // Uszkodzony lub utracony indeks nie może ukryć plików: brakujące wpisy odtwarzamy z folderów kosza.
+        val known = saved.map { it.id }.toSet()
+        val lost = base.listFiles().orEmpty().filter { it.isDirectory && it.name !in known }.mapNotNull { holder ->
+            val f = holder.listFiles()?.singleOrNull() ?: return@mapNotNull null
+            TrashEntry(holder.name, f.name, File(File(base.parentFile, RECOVERED), f.name).path, holder.lastModified(), if (f.isFile) f.length() else 0, f.isDirectory, base.path)
+        }
+        return saved + lost
+    }
+    private fun save(list: List<TrashEntry>) {
         base.mkdirs()
         File(base, ".nomedia").takeIf { !it.exists() }?.createNewFile()
-        index.writeText(JSONArray().also { a -> list.forEach { e -> a.put(JSONObject().put("id", e.id).put("name", e.name).put("original", e.original).put("deleted", e.deleted).put("size", e.size).put("directory", e.directory)) } }.toString())
+        // Przez plik tymczasowy: przerwany zapis nie zniszczy listy tego, co jest w koszu.
+        val temp = File(base, "index.json.tmp")
+        temp.writeText(JSONArray().also { a -> list.forEach { e -> a.put(JSONObject().put("id", e.id).put("name", e.name).put("original", e.original).put("deleted", e.deleted).put("size", e.size).put("directory", e.directory)) } }.toString())
+        if (!temp.renameTo(index)) { index.delete(); check(temp.renameTo(index)) { "Nie udało się zapisać listy kosza" } }
     }
-    @Synchronized fun put(file: File): TrashEntry {
-        require(supports(file)) { "Kosz działa tylko w pamięci wewnętrznej" }
+    fun put(file: File): TrashEntry {
+        require(supports(file)) { "Kosz nie obsługuje tego nośnika" }
         val id = UUID.randomUUID().toString()
         val holder = File(base, id).apply { mkdirs() }
         val size = if (file.isDirectory) file.walkTopDown().filter { it.isFile }.sumOf { it.length() } else file.length()
         val directory = file.isDirectory
-        check(file.renameTo(File(holder, file.name))) { holder.delete(); "Nie udało się przenieść do kosza: ${file.name}" }
-        val entry = TrashEntry(id, file.name, file.path, System.currentTimeMillis(), size, directory)
+        val entry = TrashEntry(id, file.name, file.path, System.currentTimeMillis(), size, directory, base.path)
+        // Wpis przed przeniesieniem: przerwanie między krokami nie gubi informacji, skąd pochodzi plik.
         save(entries() + entry)
+        check(file.renameTo(File(holder, file.name))) { holder.delete(); save(entries()); "Nie udało się przenieść do kosza: ${file.name}" }
         return entry
     }
-    @Synchronized fun restore(entry: TrashEntry): File {
+    fun restore(entry: TrashEntry): File {
         val stored = File(File(base, entry.id), entry.name)
         var target = File(entry.original)
         target.parentFile?.mkdirs()
@@ -153,10 +191,10 @@ class Trash(private val base: File = File(Environment.getExternalStorageDirector
         save(entries().filterNot { it.id == entry.id })
         return target
     }
-    @Synchronized fun remove(entry: TrashEntry) {
+    fun remove(entry: TrashEntry) {
         File(base, entry.id).deleteRecursively()
         save(entries().filterNot { it.id == entry.id })
     }
-    @Synchronized fun empty() { entries().forEach { File(base, it.id).deleteRecursively() }; save(emptyList()) }
-    companion object { const val FOLDER = ".OpenFilePowerKosz" }
+    fun empty() { entries().forEach { File(base, it.id).deleteRecursively() }; save(emptyList()) }
+    private companion object { const val RECOVERED = "Odzyskane z kosza" }
 }

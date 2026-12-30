@@ -215,10 +215,26 @@ class BrowserActions(
             }
             if (vm.query.isNotEmpty()) Icon(Icons.Rounded.Close, "Wyczyść", tint = Palette.TextDim, modifier = Modifier.size(32.dp).clip(CircleShape).clickable { vm.query = ""; if (vm.searchResults != null) vm.back() }.padding(6.dp))
         }
-        if (recursive && vm.query.isNotBlank()) Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (recursive && (vm.query.isNotBlank() || vm.searchFilter.narrows)) Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Chip(if (vm.searching) "Szukam… ${vm.searchResults?.size ?: 0}" else "Szukaj w podfolderach", vm.searchResults != null, icon = Icons.Rounded.TravelExplore) { if (vm.searching) vm.stopSearch() else vm.search(vm.query) }
             if (vm.searching) Chip("Zatrzymaj", false, icon = Icons.Rounded.Stop) { vm.stopSearch() }
         }
+        if (recursive) SearchConditions(vm)
+    }
+}
+
+/** Warunki wyszukiwania w podfolderach: treść, wiek i rozmiar. Kolejne dotknięcia zmieniają wartość. */
+@Composable private fun SearchConditions(vm: ExplorerModel) {
+    val f = vm.searchFilter
+    val day = 86_400_000L; val mb = 1024L * 1024
+    val ages = listOf("Data: dowolna" to 0L, "Ostatnie 7 dni" to 7L, "Ostatnie 30 dni" to 30L, "Ostatni rok" to 365L)
+    val sizes = listOf(Triple("Rozmiar: dowolny", 0L, Long.MAX_VALUE), Triple("Do 1 MB", 0L, mb), Triple("Ponad 10 MB", 10 * mb, Long.MAX_VALUE), Triple("Ponad 100 MB", 100 * mb, Long.MAX_VALUE), Triple("Ponad 1 GB", 1024 * mb, Long.MAX_VALUE))
+    var age by remember { mutableStateOf(ages.indexOfLast { (_, d) -> d > 0 && f.after > 0 && System.currentTimeMillis() - f.after > (d - 1) * day }.coerceAtLeast(0)) }
+    val size = sizes.indexOfFirst { it.second == f.minSize && it.third == f.maxSize }.coerceAtLeast(0)
+    Row(Modifier.padding(top = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Chip("W treści plików", f.content, icon = Icons.Rounded.Description) { vm.searchFilter = f.copy(content = !f.content) }
+        Chip(ages[age].first, age > 0, icon = Icons.Rounded.CalendarMonth) { age = (age + 1) % ages.size; vm.searchFilter = f.copy(after = ages[age].second.let { if (it == 0L) 0L else System.currentTimeMillis() - it * day }) }
+        Chip(sizes[size].first, size > 0, icon = Icons.Rounded.Straighten) { sizes[(size + 1) % sizes.size].let { vm.searchFilter = f.copy(minSize = it.second, maxSize = it.third) } }
     }
 }
 
@@ -343,6 +359,10 @@ class BrowserActions(
         Spacer(Modifier.height(10.dp))
         if (p.fraction != null) Meter(p.fraction, Modifier.fillMaxWidth())
         else LinearProgressIndicator(Modifier.fillMaxWidth().height(6.dp).clip(Pill), color = Palette.White, trackColor = Palette.White.copy(alpha = 0.12f))
+        if (vm.queue.isNotEmpty()) Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("W kolejce: ${vm.queue.size}", fontSize = 12.sp, color = Palette.TextDim, modifier = Modifier.weight(1f))
+            Text("Wyczyść kolejkę", fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clip(Pill).clickable { vm.clearQueue() }.padding(horizontal = 10.dp, vertical = 4.dp))
+        }
     }
 }
 
@@ -355,7 +375,7 @@ class BrowserActions(
             Text(if (clip.move) "Przenieś ${clip.items.size} elem." else "Kopiuj ${clip.items.size} elem.", fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Text(clip.items.take(3).joinToString { it.name } + if (clip.items.size > 3) "…" else "", fontSize = 11.sp, color = Palette.TextDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        PillButton("Wklej tutaj", enabled = !vm.busy && vm.place != null, icon = Icons.Rounded.ContentPaste) { vm.paste() }
+        PillButton(if (vm.busy) "Do kolejki" else "Wklej tutaj", enabled = vm.place != null, icon = Icons.Rounded.ContentPaste) { vm.paste() }
         RoundIcon(Icons.Rounded.Close, "Wyczyść schowek", size = 36.dp, flat = true) { vm.clearClip() }
     }
 }
@@ -423,9 +443,9 @@ class BrowserActions(
             }
             if (vm.trashEntries.isNotEmpty()) PillButton("Opróżnij", danger = true, enabled = !vm.busy) { confirm = true }
         }
-        Text("Elementy usunięte z pamięci wewnętrznej. Przywrócone wracają do pierwotnego folderu.", color = Palette.TextDim, fontSize = 12.sp, modifier = Modifier.padding(4.dp))
+        Text("Elementy usunięte z pamięci wewnętrznej i kart SD. Przywrócone wracają do pierwotnego folderu." + if (vm.trashDays > 0) " Po ${vm.trashDays} dniach znikają na stałe." else "", color = Palette.TextDim, fontSize = 12.sp, modifier = Modifier.padding(4.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (vm.trashEntries.isEmpty() && !vm.loading) Empty(Icons.Rounded.DeleteOutline, "Kosz jest pusty", if (vm.access) "Usunięte pliki z pamięci wewnętrznej trafią tutaj." else "Kosz działa po nadaniu pełnego dostępu do pamięci.", Modifier.align(Alignment.Center))
+            if (vm.trashEntries.isEmpty() && !vm.loading) Empty(Icons.Rounded.DeleteOutline, "Kosz jest pusty", if (vm.access) "Usunięte pliki z pamięci wewnętrznej i kart SD trafią tutaj." else "Kosz działa po nadaniu pełnego dostępu do pamięci.", Modifier.align(Alignment.Center))
             LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 items(vm.trashEntries, key = { it.id }) { e ->
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {

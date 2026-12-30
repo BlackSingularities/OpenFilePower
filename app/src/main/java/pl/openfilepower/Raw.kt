@@ -69,7 +69,7 @@ object RawPreview {
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
     }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-    private fun rotate(bitmap: Bitmap, orientation: Int): Bitmap {
+    internal fun rotate(bitmap: Bitmap, orientation: Int): Bitmap {
         val degrees = when (orientation) { ExifInterface.ORIENTATION_ROTATE_90 -> 90f; ExifInterface.ORIENTATION_ROTATE_180 -> 180f; ExifInterface.ORIENTATION_ROTATE_270 -> 270f; else -> 0f }
         if (degrees == 0f) return bitmap
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(degrees) }, true)
@@ -131,11 +131,11 @@ object RawPreview {
         return -1
     }
 
-    /** Bufor podglądów nie rośnie ponad ~400 MB. */
-    private fun trim(dir: File) {
+    /** Bufor podglądów nie rośnie ponad [limit] (domyślnie ~400 MB) – najdawniej używane znikają pierwsze. */
+    internal fun trim(dir: File, limit: Long = 400L * 1024 * 1024) {
         val files = dir.listFiles()?.sortedBy { it.lastModified() } ?: return
         var total = files.sumOf { it.length() }
-        for (f in files) { if (total < 400L * 1024 * 1024) break; total -= f.length(); f.delete() }
+        for (f in files) { if (total < limit) break; total -= f.length(); f.delete() }
     }
 }
 
@@ -149,5 +149,6 @@ class RawFetcher(private val data: RawImage, private val options: Options) : Fet
     }
 }
 
-/** Dane do wczytania miniatury/zdjęcia: RAW przez podgląd, reszta bezpośrednio. */
-fun Item.imageModel(): Any? = localUri?.let { if (RawFormats.isRaw(name)) RawImage(it, modified, size) else it }
+/** Dane do wczytania zdjęcia: RAW przez podgląd, z sieci przez pamięć podręczną, reszta bezpośrednio. */
+fun Item.imageModel(thumbnail: Boolean = false): Any? = localUri?.let { if (RawFormats.isRaw(name)) RawImage(it, modified, size) else it }
+    ?: if (FileRules.isImage(this)) RemoteImage(this, thumbnail) else null

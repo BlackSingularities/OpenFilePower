@@ -3,6 +3,11 @@ package pl.openfilepower
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -14,26 +19,63 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.security.SecureRandom
-import java.util.concurrent.Executors
+
+/**
+ * Włączony serwer Wi-Fi. Żyje niezależnie od ekranu aplikacji – utrzymuje go [TransferService] z powiadomieniem
+ * i przyciskiem „Zatrzymaj” – a po [IDLE_MS] bez połączeń wyłącza się sam.
+ */
+object WifiShare {
+    const val IDLE_MS = 15 * 60_000L
+    var address by mutableStateOf<String?>(null); private set
+    /** Rośnie po każdej zmianie plików przez przeglądarkę – otwarty folder odświeża się. */
+    var changes by mutableIntStateOf(0); private set
+    private var server: WifiServer? = null
+    private var context: Context? = null
+
+    @Synchronized fun start(app: Context, ip: String) {
+        if (server != null) return
+        val roots = Preferences(app).roots().filter { it.id == StorageAccess.INTERNAL_ID }
+        val s = WifiServer(Files(app) { roots }, StorageAccess.INTERNAL_ID, IDLE_MS, { if (server === it) stop() }) { changes++ }
+        s.start()
+        server = s; context = app; address = "http://$ip:${s.port}/?t=${s.token}"
+        TransferService.start(app, TransferService.WIFI)
+    }
+    @Synchronized fun stop() {
+        val s = server ?: return
+        server = null; address = null
+        s.stop()
+        context?.let { TransferService.stop(it, TransferService.WIFI) }
+    }
+}
 
 /**
  * Serwer WWW w sieci Wi-Fi: przeglądanie, pobieranie i wysyłanie plików pamięci wewnętrznej z przeglądarki komputera.
- * Dostęp tylko z kluczem losowanym przy każdym uruchomieniu (w adresie), działa do zatrzymania lub zamknięcia aplikacji.
+ * Dostęp tylko z kluczem losowanym przy każdym uruchomieniu (w adresie). Zgadywanie klucza blokuje adres, z którego przychodzi.
  */
-class WifiServer(private val files: Files, private val rootId: String, private val onChange: () -> Unit) {
-    val token: String = SecureRandom().let { r -> (1..6).map { "abcdefghjkmnpqrstuvwxyz23456789"[r.nextInt(31)] }.joinToString("") }
+class WifiServer(private val files: Files, private val rootId: String, private val idle: Long = 0, private val onIdle: (WifiServer) -> Unit = {}, private val onChange: () -> Unit) {
+    val token: String = SecureRandom().let { r -> (1..10).map { "abcdefghjkmnpqrstuvwxyz23456789"[r.nextInt(31)] }.joinToString("") }
     private var socket: ServerSocket? = null
-    private val pool = Executors.newCachedThreadPool()
+    private val pool = java.util.concurrent.ThreadPoolExecutor(0, 16, 30, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue())
+    /** Błędne klucze z danego adresu IP. */
+    private val failures = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val active = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var lastUse = SystemClock.elapsedRealtime()
     val port get() = socket?.localPort ?: 0
     val running get() = socket?.isClosed == false
 
     fun start(port: Int = 8080) {
         val s = runCatching { ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(port)) } }.getOrElse { ServerSocket(0) }
         socket = s
+        // accept() budzi się co pewien czas, by sprawdzić, czy ktoś jeszcze korzysta z serwera.
+        if (idle > 0) s.soTimeout = minOf(idle, 30_000L).toInt()
         Thread({
             while (!s.isClosed) {
-                val client = runCatching { s.accept() }.getOrNull() ?: break
-                pool.execute { runCatching { client.use { handle(it) } } }
+                val client = try { s.accept() } catch (_: java.net.SocketTimeoutException) {
+                    if (active.get() == 0 && SystemClock.elapsedRealtime() - lastUse >= idle) { onIdle(this); break }
+                    continue
+                } catch (_: Exception) { break }
+                try { pool.execute { active.incrementAndGet(); try { client.use { handle(it) } } catch (_: Exception) { } finally { active.decrementAndGet() } } }
+                catch (_: java.util.concurrent.RejectedExecutionException) { runCatching { client.close() } }
             }
         }, "wifi-server").apply { isDaemon = true }.start()
     }
@@ -62,12 +104,20 @@ class WifiServer(private val files: Files, private val rootId: String, private v
         val headers = mutableMapOf<String, String>()
         while (true) { val h = readLine(input) ?: break; if (h.isEmpty()) break; headers[h.substringBefore(':').trim().lowercase()] = h.substringAfter(':').trim() }
         val query = target.substringAfter('?', "").split('&').filter { it.contains('=') }.associate { decode(it.substringBefore('=')) to decode(it.substringAfter('=')) }
-        val length = headers["content-length"]?.toLongOrNull() ?: 0L
+        val length = headers["content-length"]?.toLongOrNull()?.coerceAtLeast(0) ?: 0L
         val body = LimitedInput(input, length)
         val request = Request(method, target.substringBefore('?'), query, headers, body)
         try {
-            if (request.query["t"] != token) { respond(out, 403, "text/html; charset=utf-8", LOCKED.toByteArray()); return }
-            route(request, out)
+            val client = socket.inetAddress?.hostAddress ?: "?"
+            if ((failures[client] ?: 0) >= MAX_FAILURES) { respond(out, 429, "text/html; charset=utf-8", LOCKED.toByteArray()); return }
+            val given = request.query["t"]
+            if (given == null || !java.security.MessageDigest.isEqual(given.toByteArray(), token.toByteArray())) {
+                // Brak klucza to zwykle samo wejście na adres lub ikona strony; liczymy tylko próby zgadywania.
+                if (given != null) failures.merge(client, 1, Int::plus)
+                respond(out, 403, "text/html; charset=utf-8", LOCKED.toByteArray()); return
+            }
+            lastUse = SystemClock.elapsedRealtime()
+            try { route(request, out) } finally { lastUse = SystemClock.elapsedRealtime() }
         } catch (e: Exception) {
             runCatching { respond(out, 500, "application/json", JSONObject().put("error", e.message ?: "Błąd").toString().toByteArray()) }
         }
@@ -93,6 +143,7 @@ class WifiServer(private val files: Files, private val rootId: String, private v
             }
             "/api/put" -> {
                 require(r.method == "POST") { "Wymagane POST" }
+                require(r.headers["content-length"]?.toLongOrNull() != null) { "Brak rozmiaru pliku" }
                 val folder = place(r.query["p"])
                 val name = r.query["n"] ?: error("Brak nazwy")
                 files.receive(r.body, folder, name, { false }) { _, _ -> }
@@ -110,23 +161,26 @@ class WifiServer(private val files: Files, private val rootId: String, private v
     }
 
     private fun respond(out: OutputStream, code: Int, type: String, body: ByteArray) {
-        val status = when (code) { 200 -> "OK"; 403 -> "Forbidden"; 404 -> "Not Found"; else -> "Error" }
-        out.write("HTTP/1.1 $code $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray())
+        val status = when (code) { 200 -> "OK"; 403 -> "Forbidden"; 429 -> "Too Many Requests"; 404 -> "Not Found"; else -> "Error" }
+        out.write("HTTP/1.1 $code $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n".toByteArray())
         out.write(body); out.flush()
     }
 
-    /** Ciało zapytania ograniczone do Content-Length. */
+    /** Ciało zapytania ograniczone do Content-Length; koniec danych przed czasem to błąd, a nie krótszy plik. */
     private class LimitedInput(private val source: InputStream, private var left: Long) : InputStream() {
-        override fun read(): Int { if (left <= 0) return -1; val b = source.read(); if (b >= 0) left--; return b }
+        override fun read(): Int { if (left <= 0) return -1; val b = source.read(); if (b < 0) throw interrupted(); left--; return b }
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (left <= 0) return -1
             val n = source.read(b, off, minOf(len.toLong(), left).toInt())
-            if (n > 0) left -= n
+            if (n < 0) throw interrupted()
+            left -= n
             return n
         }
+        private fun interrupted() = java.io.IOException("Przesyłanie przerwano – brakuje $left bajtów")
     }
 
     companion object {
+        const val MAX_FAILURES = 10
         /** Adres IPv4 telefonu w bieżącej sieci (Wi-Fi lub hotspot). */
         fun address(context: Context): String? {
             val cm = context.getSystemService(ConnectivityManager::class.java)

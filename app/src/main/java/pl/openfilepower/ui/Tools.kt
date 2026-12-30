@@ -22,12 +22,16 @@ import androidx.compose.ui.unit.sp
 import pl.openfilepower.*
 
 /** Połączenie z NAS: wykrywanie serwerów w sieci (mDNS + skan portu 445), lista udziałów, logowanie. */
-@Composable fun NetworkPanel(vm: ExplorerModel, dismiss: () -> Unit, submit: (String, String, String, String, String, String) -> Unit) {
-    var name by remember { mutableStateOf("") }; var host by remember { mutableStateOf("") }; var share by remember { mutableStateOf("") }
-    var user by remember { mutableStateOf("") }; var pass by remember { mutableStateOf("") }; var domain by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) { vm.clearShares(); if (vm.nasHosts.isEmpty()) vm.scanNas() }
+@Composable fun NetworkPanel(vm: ExplorerModel, existing: Root? = null, dismiss: () -> Unit) {
+    val saved = remember { existing?.address?.removePrefix("smb://")?.trimEnd('/') }
+    var name by remember { mutableStateOf(existing?.name ?: "") }; var host by remember { mutableStateOf(saved?.substringBefore('/') ?: "") }; var share by remember { mutableStateOf(saved?.substringAfter('/', "") ?: "") }
+    var user by remember { mutableStateOf(existing?.user ?: "") }; var pass by remember { mutableStateOf("") }; var domain by remember { mutableStateOf(existing?.domain ?: "") }
+    var signing by remember { mutableStateOf(existing?.signing ?: true) }
+    // Puste pole przy tym samym użytkowniku oznacza dotychczasowe hasło – aplikacja go nie wyświetla.
+    val password = { if (pass.isEmpty() && existing != null && user == existing.user) existing.password else pass }
+    LaunchedEffect(Unit) { vm.clearShares(); if (existing == null && vm.nasHosts.isEmpty()) vm.scanNas() }
     DisposableEffect(Unit) { onDispose { vm.stopNasScan() } }
-    Panel("Połącz z NAS", { dismiss() }) {
+    Panel(if (existing == null) "Połącz z NAS" else "Edytuj połączenie", { dismiss() }) {
         Group("Wykryte w sieci") {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (vm.nasScanning) CircularProgressIndicator(Modifier.size(18.dp), color = Palette.White, strokeWidth = 2.dp) else Icon(Icons.Rounded.Radar, null, Modifier.size(18.dp))
@@ -48,10 +52,11 @@ import pl.openfilepower.*
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 DarkField(host, { host = it.trim(); vm.clearShares() }, "Serwer, np. 192.168.1.10", leading = Icons.Rounded.Dns)
                 DarkField(user, { user = it }, "Użytkownik (puste = gość)", leading = Icons.Rounded.Person)
-                DarkField(pass, { pass = it }, "Hasło", password = true, leading = Icons.Rounded.Lock)
+                DarkField(pass, { pass = it }, if (existing == null) "Hasło" else "Hasło (puste = bez zmian)", password = true, leading = Icons.Rounded.Lock)
                 DarkField(domain, { domain = it }, "Domena (opcjonalnie)")
-                PillButton(if (vm.nasSharesBusy) "Pobieranie udziałów…" else "Pokaż udziały", primary = false, enabled = host.isNotBlank() && !vm.nasSharesBusy, icon = Icons.Rounded.FolderShared) { vm.listShares(host, user, pass, domain) }
+                PillButton(if (vm.nasSharesBusy) "Pobieranie udziałów…" else "Pokaż udziały", primary = false, enabled = host.isNotBlank() && !vm.nasSharesBusy, icon = Icons.Rounded.FolderShared) { vm.listShares(host, user, password(), domain) }
             }
+            if (user.isNotBlank()) SwitchRow(Icons.Rounded.VerifiedUser, "Wymagaj podpisywania", "Chroni przed podmianą danych w sieci. Wyłącz, jeśli NAS odrzuca połączenie.", signing) { signing = it }
         }
         val shares = vm.nasShares?.takeIf { it.first == host }?.second
         Group("Udział") {
@@ -67,7 +72,7 @@ import pl.openfilepower.*
         Text("SMB 2/3. Połączenie zostanie sprawdzone przed zapisaniem; hasło jest szyfrowane kluczem Android Keystore.", color = Palette.TextFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
             PillButton("Anuluj", primary = false, onClick = dismiss)
-            PillButton("Połącz", enabled = host.isNotBlank() && share.isNotBlank() && !vm.busy, icon = Icons.Rounded.Link) { submit(name.ifBlank { "$share na $host" }, host, share, user, pass, domain) }
+            PillButton(if (existing == null) "Połącz" else "Zapisz", enabled = host.isNotBlank() && share.isNotBlank() && !vm.busy, icon = Icons.Rounded.Link) { vm.addNetwork(name.ifBlank { "$share na $host" }, host, share, user, password(), domain, signing, existing); dismiss() }
         }
         Spacer(Modifier.height(24.dp))
     }
@@ -162,13 +167,25 @@ enum class RenameMode(val label: String) { PATTERN("Wzorzec"), REPLACE("Zamień"
 
 
 /** Połączenie z serwerem SFTP, FTP/FTPS albo WebDAV (np. Nextcloud). */
-@Composable fun RemotePanel(vm: ExplorerModel, dismiss: () -> Unit) {
-    var protocol by remember { mutableStateOf(RemoteProtocol.SFTP) }
-    var host by remember { mutableStateOf("") }; var port by remember { mutableStateOf("") }; var path by remember { mutableStateOf("") }
-    var user by remember { mutableStateOf("") }; var pass by remember { mutableStateOf("") }; var name by remember { mutableStateOf("") }
-    Panel("Serwer SFTP, FTP lub WebDAV", { dismiss() }) {
+@Composable fun RemotePanel(vm: ExplorerModel, existing: Root? = null, dismiss: () -> Unit) {
+    val saved = remember { existing?.let { RemoteAddress.parse(it.address) } }
+    var protocol by remember { mutableStateOf(saved?.protocol ?: RemoteProtocol.SFTP) }
+    var host by remember { mutableStateOf(saved?.host ?: "") }; var port by remember { mutableStateOf(saved?.port?.toString() ?: "") }; var path by remember { mutableStateOf(saved?.base?.joinToString("/") ?: "") }
+    var user by remember { mutableStateOf(existing?.user ?: "") }; var pass by remember { mutableStateOf("") }; var name by remember { mutableStateOf(existing?.name ?: "") }
+    var key by remember { mutableStateOf(existing?.key ?: "") }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val pickKey = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runCatching {
+            val text = context.contentResolver.openInputStream(uri)!!.use { s -> val b = ByteArray(65_536); var n = 0; while (n < b.size) { val r = s.read(b, n, b.size - n); if (r < 0) break; n += r }; String(b, 0, n) }
+            require("PRIVATE KEY" in text || text.startsWith("PuTTY-User-Key-File")) { "To nie jest klucz prywatny SSH" }
+            text
+        }.onSuccess { key = it }.onFailure { vm.error = it.message ?: "Nie można odczytać klucza" }
+    }
+    // Puste pole przy tym samym użytkowniku i rodzaju logowania oznacza dotychczasowe hasło – aplikacja go nie wyświetla.
+    val password = { if (pass.isEmpty() && existing != null && user == existing.user && key == existing.key) existing.password else pass }
+    Panel(if (existing == null) "Serwer SFTP, FTP lub WebDAV" else "Edytuj połączenie", { dismiss() }) {
         Group("Protokół") {
-            Column(Modifier.padding(12.dp)) { FlowRowCompat { RemoteProtocol.entries.forEach { p -> Chip(p.label, protocol == p) { protocol = p } } } }
+            Column(Modifier.padding(12.dp)) { FlowRowCompat { RemoteProtocol.entries.forEach { p -> Chip(p.label, protocol == p) { if (port == "${protocol.port}") port = ""; protocol = p } } } }
         }
         Group("Serwer i logowanie") {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -176,24 +193,51 @@ enum class RenameMode(val label: String) { PATTERN("Wzorzec"), REPLACE("Zamień"
                 DarkField(port, { port = it.filter(Char::isDigit).take(5) }, "Port (domyślnie ${protocol.port})")
                 DarkField(path, { path = it }, if (protocol == RemoteProtocol.WEBDAV || protocol == RemoteProtocol.WEBDAVS) "Ścieżka, np. remote.php/dav/files/jan" else "Folder startowy (opcjonalnie)", leading = Icons.Rounded.Folder)
                 DarkField(user, { user = it }, if (protocol == RemoteProtocol.FTP || protocol == RemoteProtocol.FTPS) "Użytkownik (puste = anonimowo)" else "Użytkownik", leading = Icons.Rounded.Person)
-                DarkField(pass, { pass = it }, "Hasło", password = true, leading = Icons.Rounded.Lock)
+                DarkField(pass, { pass = it }, if (protocol == RemoteProtocol.SFTP && key.isNotEmpty()) "Hasło klucza (jeśli jest)" else if (existing == null) "Hasło" else "Hasło (puste = bez zmian)", password = true, leading = Icons.Rounded.Lock)
+                if (protocol == RemoteProtocol.SFTP) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillButton(if (key.isEmpty()) "Zaloguj kluczem SSH…" else "Zmień klucz SSH…", primary = false, icon = Icons.Rounded.Key) { pickKey.launch(arrayOf("*/*")) }
+                    if (key.isNotEmpty()) PillButton("Usuń klucz", primary = false) { key = "" }
+                }
                 DarkField(name, { name = it }, "Nazwa połączenia (opcjonalnie)")
             }
         }
         val note = when (protocol) {
-            RemoteProtocol.SFTP -> "Odcisk klucza serwera zostanie zapamiętany przy pierwszym połączeniu; jego zmiana zablokuje połączenie."
+            RemoteProtocol.SFTP -> "Przy pierwszym połączeniu aplikacja pokaże odcisk klucza serwera do potwierdzenia, zanim wyśle hasło."
             RemoteProtocol.FTP -> "Zwykły FTP przesyła hasło bez szyfrowania – używaj go tylko w zaufanej sieci."
             RemoteProtocol.WEBDAV -> "WebDAV przez HTTP przesyła hasło bez szyfrowania – wybierz HTTPS, jeśli serwer go obsługuje."
-            else -> "Połączenie szyfrowane TLS."
+            else -> "Połączenie szyfrowane TLS. Przy własnym certyfikacie serwera aplikacja poprosi o potwierdzenie odcisku."
         }
         Text("$note Połączenie zostanie sprawdzone przed zapisaniem; hasło jest szyfrowane kluczem Android Keystore.", color = Palette.TextFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
             PillButton("Anuluj", primary = false, onClick = dismiss)
-            PillButton("Połącz", enabled = host.isNotBlank() && !vm.busy, icon = Icons.Rounded.Link) {
-                vm.addRemote(protocol, host, port.toIntOrNull() ?: protocol.port, path, user, pass, name) { dismiss() }
+            PillButton(if (existing == null) "Połącz" else "Zapisz", enabled = host.isNotBlank() && !vm.busy, icon = Icons.Rounded.Link) {
+                vm.addRemote(protocol, host, port.toIntOrNull() ?: protocol.port, path, user, password(), name, key, existing) { dismiss() }
             }
         }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+/** Kod QR na białym tle – ciemny motyw odwróciłby kolory, a część skanerów takich kodów nie czyta. */
+@Composable private fun QrCode(text: String) {
+    val matrix = remember(text) { runCatching { com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0, mapOf(com.google.zxing.EncodeHintType.MARGIN to 2)) }.getOrNull() } ?: return
+    androidx.compose.foundation.Canvas(Modifier.size(200.dp).clip(RoundedCornerShape(12.dp)).background(Color.White)) {
+        val cell = size.width / matrix.width
+        for (y in 0 until matrix.height) for (x in 0 until matrix.width) if (matrix[x, y])
+            drawRect(Color.Black, androidx.compose.ui.geometry.Offset(x * cell, y * cell), androidx.compose.ui.geometry.Size(cell + 0.5f, cell + 0.5f))
+    }
+}
+
+/** Tożsamość serwera do potwierdzenia: hasło nie zostało jeszcze wysłane. */
+@Composable fun TrustDialog(vm: ExplorerModel, prompt: TrustPrompt) {
+    val s = prompt.server
+    DarkDialog(if (s.changed) "Tożsamość serwera się zmieniła" else "Nieznany serwer", { vm.trustPrompt = null }, buttons = {
+        PillButton("Anuluj", primary = false) { vm.trustPrompt = null }
+        PillButton(if (s.changed) "Zaufaj nowemu odciskowi" else "Zaufaj i połącz", danger = s.changed) { vm.acceptServer(prompt) }
+    }) {
+        Text(if (s.changed) "Serwer ${s.host} przedstawia się innym kluczem niż poprzednio. Tak bywa po reinstalacji lub odnowieniu certyfikatu, ale też gdy ktoś się pod niego podszywa. Hasło nie zostało wysłane."
+            else "Łączysz się z ${s.host} pierwszy raz albo używa on własnego certyfikatu. Porównaj odcisk z tym w panelu serwera. Hasło nie zostało jeszcze wysłane.", color = if (s.changed) Palette.Record else Palette.TextDim, fontSize = 13.sp, lineHeight = 18.sp)
+        androidx.compose.foundation.text.selection.SelectionContainer { RawText(s.fingerprint, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
     }
 }
 
@@ -203,10 +247,11 @@ enum class RenameMode(val label: String) { PATTERN("Wzorzec"), REPLACE("Zamień"
     Panel("Przesyłanie przez Wi-Fi", { dismiss() }) {
         Group(null) {
             Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(if (vm.wifiServer != null) Icons.Rounded.Wifi else Icons.Rounded.WifiOff, null, Modifier.size(44.dp))
+                Icon(if (vm.wifiAddress != null) Icons.Rounded.Wifi else Icons.Rounded.WifiOff, null, Modifier.size(44.dp))
                 val address = vm.wifiAddress
                 if (address != null) {
-                    Text("Wpisz w przeglądarce komputera w tej samej sieci:", color = Palette.TextDim, fontSize = 13.sp)
+                    QrCode(address)
+                    Text("Zeskanuj kod drugim telefonem albo wpisz w przeglądarce komputera w tej samej sieci:", color = Palette.TextDim, fontSize = 13.sp)
                     androidx.compose.foundation.text.selection.SelectionContainer { Text(address, fontSize = 17.sp, fontWeight = FontWeight.Bold, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PillButton("Kopiuj adres", primary = false, icon = Icons.Rounded.ContentCopy) {
@@ -221,7 +266,7 @@ enum class RenameMode(val label: String) { PATTERN("Wzorzec"), REPLACE("Zamień"
                 }
             }
         }
-        Text("Adres zawiera losowy klucz zmieniany przy każdym uruchomieniu – bez niego nikt w sieci nie zobaczy plików. Połączenie nie jest szyfrowane, więc używaj go w domowej sieci. Serwer działa, dopóki aplikacja jest otwarta.", color = Palette.TextFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
+        Text("Adres zawiera losowy klucz zmieniany przy każdym uruchomieniu – bez niego nikt w sieci nie zobaczy plików. Połączenie nie jest szyfrowane, więc używaj go w domowej sieci. Serwer działa także w tle; wyłączysz go w powiadomieniu, a po 15 minutach bez użycia zatrzyma się sam.", color = Palette.TextFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
         Spacer(Modifier.height(24.dp))
     }
 }

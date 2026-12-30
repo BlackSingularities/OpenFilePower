@@ -12,7 +12,6 @@ import jcifs.smb.SmbFile
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -114,11 +113,7 @@ class NasDiscovery(private val context: Context) {
 
     /** Lista udziałów serwera (bez ukrytych administracyjnych, np. C$, IPC$). */
     fun shares(host: String, user: String, password: String, domain: String): List<String> {
-        val config = Properties().apply {
-            setProperty("jcifs.smb.client.minVersion", "SMB202"); setProperty("jcifs.smb.client.maxVersion", "SMB311")
-            setProperty("jcifs.smb.client.connTimeout", "8000"); setProperty("jcifs.smb.client.responseTimeout", "10000")
-        }
-        val base = BaseContext(PropertyConfiguration(config))
+        val base = BaseContext(PropertyConfiguration(Files.smbProperties(8000, 10000, false)))
         val ctx = if (user.isBlank()) base.withGuestCrendentials() else base.withCredentials(NtlmPasswordAuthenticator(domain, user, password))
         return SmbFile("smb://$host/", ctx).use { root -> root.listFiles().map { it.name.trimEnd('/') }.filterNot { it.endsWith("$") }.sortedWith { a, b -> naturalCompare(a, b) } }
     }

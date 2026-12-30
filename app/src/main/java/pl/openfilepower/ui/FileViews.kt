@@ -76,7 +76,7 @@ fun describe(item: Item): String = if (item.directory) (if (item.children >= 0) 
     item: Item, vm: ExplorerModel, size: androidx.compose.ui.unit.Dp = 44.dp, corner: androidx.compose.ui.unit.Dp = 12.dp,
     draggable: Boolean = true, plain: Boolean = false, onClick: (() -> Unit)? = null, onLongClick: (() -> Unit)? = null,
 ) {
-    val thumb = vm.thumbnails && item.localUri != null && (FileRules.isImage(item) || FileRules.isVideo(item))
+    val thumb = vm.thumbnails && (FileRules.isImage(item) || item.localUri != null && FileRules.isVideo(item))
     // `plain` – bez kapsla pod ikoną: zamiast obrysowanego tła sama, znacznie większa ikona.
     val tile = plain && !thumb
     Box(
@@ -89,7 +89,7 @@ fun describe(item: Item): String = if (item.directory) (if (item.children >= 0) 
     ) {
         Icon(iconFor(item), null, Modifier.size(size * if (tile) 0.74f else 0.52f), tint = if (item.directory) Palette.Folder else Palette.TextDim)
         if (thumb) {
-            AsyncImage(item.imageModel(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            AsyncImage(item.imageModel(thumbnail = true), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             if (FileRules.isVideo(item)) Icon(Icons.Rounded.PlayCircle, null, Modifier.size(size * 0.4f), tint = Color.White)
         }
     }

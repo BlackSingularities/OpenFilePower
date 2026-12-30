@@ -21,7 +21,26 @@ class PasswordNeeded(message: String = "Archiwum jest zabezpieczone hasłem") : 
 
 enum class ArchiveFormat(val label: String, val extension: String) { ZIP("ZIP", "zip"), SEVEN_Z("7z", "7z"), TAR_GZ("TAR.GZ", "tar.gz") }
 
-/** Podgląd, rozpakowywanie i tworzenie archiwów: ZIP (także z hasłem AES), 7z, RAR (do wersji 4), TAR, GZ, BZ2, XZ. */
+/**
+ * Zabezpieczenie przed „bombą”: małym archiwum, które po rozpakowaniu zapełnia pamięć. Przerywa, gdy kończy się
+ * miejsce w celu albo gdy treść jest nienaturalnie duża względem archiwum ([compressed] bajtów).
+ */
+internal class ExtractGuard(private val compressed: Long, private val free: () -> Long) {
+    private var written = 0L; private var checked = 0L
+    fun add(bytes: Long) {
+        written += bytes
+        check(written < BOMB_SIZE || compressed <= 0 || written / compressed < BOMB_RATIO) { "Archiwum rozpakowuje się do podejrzanie dużego rozmiaru – przerwano" }
+        if (written - checked >= CHECK_EVERY) { checked = written; check(free() > RESERVE) { "Za mało miejsca, aby rozpakować archiwum" } }
+    }
+    companion object {
+        const val RESERVE = 64L * 1024 * 1024
+        const val CHECK_EVERY = 16L * 1024 * 1024
+        const val BOMB_SIZE = 2L * 1024 * 1024 * 1024
+        const val BOMB_RATIO = 500
+    }
+}
+
+/** Podgląd, rozpakowywanie i tworzenie archiwów: ZIP (także z hasłem AES), 7z, RAR (4 i 5), TAR, GZ, BZ2, XZ. */
 class Archives(private val context: Context, private val files: Files) {
     private enum class Kind { ZIP, SEVEN_Z, RAR, TAR, TAR_GZ, TAR_BZ2, TAR_XZ, GZ, BZ2, XZ }
     private fun kind(item: Item): Kind {
@@ -52,6 +71,7 @@ class Archives(private val context: Context, private val files: Files) {
         if (files.root(item.place).direct) return block(files.file(item.place))
         val dir = File(context.cacheDir, "archives/${UUID.randomUUID()}").apply { mkdirs() }
         try {
+            check(dir.usableSpace > item.size + ExtractGuard.RESERVE) { "Za mało miejsca w pamięci telefonu na tymczasową kopię archiwum" }
             val temp = File(dir, FileRules.sanitize(item.name))
             files.download(item, temp, cancelled) { _, _ -> }
             return block(temp)
@@ -70,14 +90,14 @@ class Archives(private val context: Context, private val files: Files) {
     private fun sevenZ(file: File, password: String?): SevenZFile = SevenZFile.builder().setFile(file).apply { if (!password.isNullOrEmpty()) setPassword(password.toCharArray()) }.get()
 
     private fun rar(file: File, password: String?): com.github.junrar.Archive = try {
-        com.github.junrar.Archive(file, password)
-    } catch (e: com.github.junrar.exception.UnsupportedRarV5Exception) { error("RAR 5 nie jest obsługiwany – rozpakuj go na komputerze lub zapisz jako RAR 4 / 7z") }
+        com.github.junrar.Archive(file, com.github.junrar.ArchiveOptions.builder().maxDictionarySize(RAR_DICTIONARY).apply { if (!password.isNullOrEmpty()) password(password) }.build())
+    } catch (e: com.github.junrar.exception.UnsupportedDictionarySizeException) { error("To archiwum RAR wymaga zbyt dużo pamięci – rozpakuj je na komputerze") }
 
     private fun passwordError(e: Throwable): Boolean {
         var t: Throwable? = e
         while (t != null) {
             if (t is org.apache.commons.compress.PasswordRequiredException) return true
-            if (t is com.github.junrar.exception.CrcErrorException) return true
+            if (t is com.github.junrar.exception.CrcErrorException || t is com.github.junrar.exception.WrongPasswordException || t is com.github.junrar.exception.UnsupportedRarEncryptedException) return true
             if (t is net.lingala.zip4j.exception.ZipException && t.type == net.lingala.zip4j.exception.ZipException.Type.WRONG_PASSWORD) return true
             if (t.message?.contains("password", true) == true) return true
             t = t.cause
@@ -115,12 +135,23 @@ class Archives(private val context: Context, private val files: Files) {
         }
     }
 
-    /** Rozpakowuje do nowego folderu w [parent]. */
-    fun extract(item: Item, parent: Place, password: String?, cancelled: () -> Boolean, progress: (String, Long) -> Unit): Place = guarded(password) {
+    /** Czy wpis archiwum należy do wybranych: wprost albo przez zaznaczony folder. */
+    private fun selection(only: Set<String>?): (String) -> Boolean {
+        if (only == null) return { true }
+        fun clean(path: String) = path.replace('\\', '/').split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
+        val wanted = only.map(::clean).toSet()
+        return { path -> val p = clean(path); p in wanted || wanted.any { p.startsWith("$it/") } }
+    }
+    /** Rozpakowuje do nowego folderu w [parent]; [only] – tylko wskazane wpisy (ścieżki z [entries]). */
+    fun extract(item: Item, parent: Place, password: String?, cancelled: () -> Boolean, only: Set<String>? = null, report: (String, Long) -> Unit): Place = guarded(password) {
+        val accept = selection(only)
+        val target = if (files.root(parent).direct) files.file(parent) else null
+        val guard = ExtractGuard(item.size) { target?.usableSpace ?: Long.MAX_VALUE }
+        val progress: (String, Long) -> Unit = { name, bytes -> guard.add(bytes); report(name, bytes) }
         when (val k = kind(item)) {
             Kind.ZIP -> {
                 // Zwykły ZIP rozpakowujemy strumieniowo; szyfrowanych wpisów java.util.zip nie czyta – wtedy zip4j.
-                val plain = if (!password.isNullOrEmpty()) null else try { files.extract(item, parent, cancelled, progress) } catch (e: java.util.zip.ZipException) {
+                val plain = if (!password.isNullOrEmpty()) null else try { files.extract(item, parent, cancelled, accept, progress) } catch (e: java.util.zip.ZipException) {
                     if (e.message?.contains("encrypt", true) == true) null else throw e
                 }
                 if (plain != null) plain
@@ -130,6 +161,7 @@ class Archives(private val context: Context, private val files: Files) {
                         val zip = net.lingala.zip4j.ZipFile(f, password.toCharArray())
                         files.unpack(parent, baseName(item), cancelled, progress) { sink ->
                             zip.fileHeaders.forEach { h ->
+                                if (!accept(h.fileName)) return@forEach
                                 if (h.isDirectory) sink(h.fileName, true, 0, null)
                                 else zip.getInputStream(h).use { sink(h.fileName, false, net.lingala.zip4j.util.Zip4jUtil.dosToExtendedEpochTme(h.lastModifiedTime), it) }
                             }
@@ -142,6 +174,7 @@ class Archives(private val context: Context, private val files: Files) {
                     files.unpack(parent, baseName(item), cancelled, progress) { sink ->
                         while (true) {
                             val e: SevenZArchiveEntry = z.nextEntry ?: break
+                            if (!accept(e.name)) continue
                             val stream = object : InputStream() {
                                 override fun read() = z.read()
                                 override fun read(b: ByteArray, off: Int, len: Int) = z.read(b, off, len)
@@ -157,6 +190,7 @@ class Archives(private val context: Context, private val files: Files) {
                     files.unpack(parent, baseName(item), cancelled, progress) { sink ->
                         r.fileHeaders.forEach { h ->
                             val name = h.fileName.replace('\\', '/')
+                            if (!accept(name)) return@forEach
                             if (h.isDirectory) sink(name, true, 0, null)
                             else r.getInputStream(h).use { sink(name, false, h.mTime?.time ?: 0, it) }
                         }
@@ -168,7 +202,7 @@ class Archives(private val context: Context, private val files: Files) {
                 files.unpack(parent, baseName(item), cancelled, progress) { sink ->
                     while (true) {
                         val e: TarArchiveEntry = tar.nextEntry ?: break
-                        if (e.isSymbolicLink || e.isLink) continue
+                        if (e.isSymbolicLink || e.isLink || !accept(e.name)) continue
                         sink(e.name, e.isDirectory, e.modTime?.time ?: 0, if (e.isDirectory) null else tar)
                     }
                 }
@@ -240,5 +274,9 @@ class Archives(private val context: Context, private val files: Files) {
                 } finally { dir.deleteRecursively() }
             }
         }
+    }
+    private companion object {
+        /** Słownik RAR 5 może mieć gigabajty; tyle pamięci aplikacja bezpiecznie udźwignie. */
+        const val RAR_DICTIONARY = 64L * 1024 * 1024
     }
 }

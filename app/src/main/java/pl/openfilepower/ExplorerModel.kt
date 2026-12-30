@@ -18,11 +18,13 @@ import java.util.UUID
 
 data class FolderTab(val id: String = UUID.randomUUID().toString(), val place: Place, val history: List<Place> = emptyList())
 data class Details(val item: Item, val values: List<Pair<String, String>>, val preview: Any? = null, val loading: Boolean = false)
+/** Serwer o niepotwierdzonej tożsamości: po akceptacji odcisku [retry] ponawia operację. */
+class TrustPrompt(val server: UntrustedServer, val retry: () -> Unit)
 data class PendingPaste(val clip: Clip, val destination: Place, val conflicts: List<Item>)
 data class EditorState(val item: Item, val original: String, val text: String, val readOnly: Boolean = false, val charset: java.nio.charset.Charset = Charsets.UTF_8) { val modified get() = text != original }
 data class ArchiveState(val item: Item, val entries: List<Pair<String, Long>>, val password: String? = null)
 /** Prośba o hasło do archiwum; [extract] – po podaniu od razu rozpakuj. */
-data class PasswordPrompt(val item: Item, val extract: Boolean, val wrong: Boolean)
+data class PasswordPrompt(val item: Item, val extract: Boolean, val wrong: Boolean, val only: Set<String>? = null)
 /** Operacja, którą można cofnąć przez kilka sekund po wykonaniu (pasek z przyciskiem „Cofnij”). */
 class Undo(val message: String, val action: suspend () -> Unit)
 data class Progress(val title: String, val text: String = "", val fraction: Float? = null, val cancellable: Boolean = false)
@@ -66,7 +68,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     val files = Files(app) { allRoots }
     private val updater = Updates(app)
     private val media = MediaIndex(app)
-    val trash = Trash()
+    val trash = Trash(app)
     val archives = Archives(app, files)
     val sync = SyncController(app, viewModelScope, { notice = it }, { error = it })
 
@@ -90,6 +92,12 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     var query by mutableStateOf("")
     var searchResults by mutableStateOf<List<Item>?>(null); private set
     var searching by mutableStateOf(false); private set
+    var trustPrompt by mutableStateOf<TrustPrompt?>(null)
+    /** Wklejenia czekające na koniec bieżącej operacji. */
+    var queue by mutableStateOf<List<Pair<Clip, Place>>>(emptyList()); private set
+    /** Serwer edytowany w panelu połączenia. */
+    var editingRoot by mutableStateOf<Root?>(null)
+    var searchFilter by mutableStateOf(SearchFilter())
     var pendingPaste by mutableStateOf<PendingPaste?>(null)
     var editor by mutableStateOf<EditorState?>(null)
     var archive by mutableStateOf<ArchiveState?>(null)
@@ -185,10 +193,19 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        RemoteMedia.files = files
+        files.verify = prefs.flag("verifyCopies", false)
         syncAccess()
         // Zapisane karty: start w ostatnim folderze; bez kart – ekran startowy.
         if (tabs.isNotEmpty()) view = View.Browse
         refresh()
+        // Kolejka rusza, gdy skończy się operacja i użytkownik rozstrzygnie ewentualne konflikty.
+        viewModelScope.launch {
+            snapshotFlow { queue.isNotEmpty() && !busy && pendingPaste == null }.collect { ready ->
+                if (ready) queue.firstOrNull()?.let { (clip, target) -> queue = queue.drop(1); startPaste(clip, target, false) }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) { runCatching { trash.purge(prefs.text("trashDays", "0").toIntOrNull() ?: 0) } }
         if (prefs.autoUpdate && BuildConfig.UPDATES_ENABLED) checkUpdates(false)
     }
 
@@ -304,37 +321,48 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
             roots = roots + root; prefs.saveRoots(roots); navigate(Place(root.id), true)
         } catch (e: Exception) { error = e.message }
     }
-    fun addNetwork(name: String, host: String, share: String, user: String, password: String, domain: String) {
-        operation("Łączenie z NAS") {
+    /** Zapisuje nowe lub zmienione źródło sieciowe. Identyfikator zostaje, więc karty, ulubione i pary synchronizacji działają dalej. */
+    private fun saveRoot(root: Root, previous: Root?) {
+        roots = if (previous == null) roots + root else roots.map { if (it.id == root.id) root else it }
+        prefs.saveRoots(roots)
+        if (previous != null) {
+            files.disconnect(previous)
+            if (previous.address != root.address) sync.forgetState(root.id)
+            tree.clear()
+        }
+    }
+    fun addNetwork(name: String, host: String, share: String, user: String, password: String, domain: String, signing: Boolean, previous: Root? = null) {
+        operation(if (previous == null) "Łączenie z NAS" else "Sprawdzanie połączenia") {
             require(name.isNotBlank() && host.matches(Regex("[a-zA-Z0-9.:-]+")) && share.isNotBlank()) { "Podaj nazwę, adres serwera i udział" }
             require(!share.contains('/') && !share.contains('\\')) { "Podaj nazwę pojedynczego udziału" }
             FileRules.validateName(share.trim())
             val address = "smb://${host.trim()}/${share.trim()}/"
-            require(roots.none { it.address == address }) { "Ten udział jest już dodany" }
-            val root = Root(UUID.randomUUID().toString(), name.trim(), address, user, domain, password)
+            require(roots.none { it.address == address && it.id != previous?.id }) { "Ten udział jest już dodany" }
+            val root = Root(previous?.id ?: UUID.randomUUID().toString(), name.trim(), address, user, domain, password, signing = signing)
             withContext(Dispatchers.IO) { Files(getApplication()) { listOf(root) }.list(Place(root.id)) }
-            roots = roots + root; prefs.saveRoots(roots); navigate(Place(root.id), true); notice = "Połączono z NAS"
+            saveRoot(root, previous); navigate(Place(root.id), previous == null); notice = "Połączono z NAS"
         }
     }
     /** Dodaje serwer SFTP/FTP/WebDAV po sprawdzeniu, że da się wylistować folder startowy. */
-    fun addRemote(protocol: RemoteProtocol, host: String, port: Int, path: String, user: String, password: String, name: String, done: () -> Unit) {
-        operation("Łączenie z ${protocol.label}") {
+    fun addRemote(protocol: RemoteProtocol, host: String, port: Int, path: String, user: String, password: String, name: String, key: String = "", previous: Root? = null, done: () -> Unit) {
+        operation("Łączenie z ${protocol.label}", { addRemote(protocol, host, port, path, user, password, name, key, previous, done) }) {
             val cleanHost = host.trim().removePrefix("${protocol.scheme}://").removePrefix("https://").removePrefix("http://").trimEnd('/')
             require(cleanHost.matches(Regex("[a-zA-Z0-9.:\\[\\]-]+"))) { "Podaj poprawny adres serwera" }
             require(port in 1..65535) { "Nieprawidłowy port" }
             val base = path.replace('\\', '/').split('/').map { it.trim() }.filter { it.isNotEmpty() }
             base.forEach(FileRules::validateName)
             val address = RemoteAddress(protocol, cleanHost, port, base).toString()
-            require(roots.none { it.address == address && it.user == user }) { "Ten serwer jest już dodany" }
+            require(roots.none { it.address == address && it.user == user && it.id != previous?.id }) { "Ten serwer jest już dodany" }
             val label = name.trim().ifBlank { (base.lastOrNull()?.let { "$it na " } ?: "") + cleanHost }
-            val root = Root(UUID.randomUUID().toString(), label, address, user.trim(), "", password)
+            val root = Root(previous?.id ?: UUID.randomUUID().toString(), label, address, user.trim(), "", password, if (protocol == RemoteProtocol.SFTP) key else "")
             withContext(Dispatchers.IO) { RemoteConnections.open(context, root).use { it.list(emptyList()) } }
-            roots = roots + root; prefs.saveRoots(roots); done(); navigate(Place(root.id), true); notice = "Połączono z ${protocol.label}"
+            saveRoot(root, previous); done(); navigate(Place(root.id), previous == null); notice = "Połączono z ${protocol.label}"
         }
     }
     fun removeRoot(root: Root) {
         if (busy || root.direct) return
-        if (root.remote) context.getSharedPreferences("hostkeys", android.content.Context.MODE_PRIVATE).edit().remove(RemoteAddress.parse(root.address).let { "${it.host}:${it.port}" }).apply()
+        if (root.remote) context.getSharedPreferences("hostkeys", android.content.Context.MODE_PRIVATE).edit().apply { RemoteAddress.parse(root.address).let { a -> remove("${a.host}:${a.port}"); remove("tls:${a.host}:${a.port}") } }.apply()
+        files.disconnect(root)
         if (!root.network) runCatching { context.contentResolver.releasePersistableUriPermission(Uri.parse(root.address), Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
         roots = roots - root; prefs.saveRoots(roots)
         tabs = tabs.filterNot { it.place.root == root.id }; active = 0; saveTabs()
@@ -391,7 +419,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     fun openCategory(category: Category) { view = View.Category(category); resetListing(); refresh() }
     /** Folder, dla którego otwarto tworzenie nowej pary synchronizacji. */
     var syncDraft by mutableStateOf<Place?>(null)
-    fun viewModelRun(block: suspend () -> Unit) = operation("Proszę czekać", block)
+    fun viewModelRun(block: suspend () -> Unit) = operation("Proszę czekać", block = block)
     fun openSync() { view = View.Sync; resetListing(); sync.markSeen(); refresh() }
     fun openTrash() { view = View.Trash; resetListing(); refresh() }
     fun openGallery(album: Place? = null) { galleryAlbum = album; galleryAlbums = false; view = View.Gallery; resetListing(); refresh() }
@@ -430,7 +458,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = "Nie można otworzyć folderu: ${e.message}" }
+            catch (e: Exception) { if (!askTrust(e) { refresh() }) error = "Nie można otworzyć folderu: ${e.message}" }
             finally { loading = false }
         }
     }
@@ -451,10 +479,23 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Pokazuje odcisk nieznanego lub zmienionego serwera zamiast zwykłego błędu. */
+    private fun askTrust(e: Throwable, retry: () -> Unit): Boolean {
+        trustPrompt = TrustPrompt(e.untrusted() ?: return false, retry)
+        return true
+    }
+    fun acceptServer(prompt: TrustPrompt) {
+        trustPrompt = null
+        SavedHostKeys(context).remember(prompt.server.key, prompt.server.fingerprint)
+        // Pytanie pojawia się w trakcie nieudanej operacji – ponawiamy, gdy zwolni miejsce.
+        viewModelScope.launch { while (busy) delay(20); prompt.retry() }
+    }
+
     // ——— Wyszukiwanie rekurencyjne ———
     fun search(text: String) {
         val start = place ?: return
-        if (text.isBlank()) return
+        val filter = searchFilter
+        if (text.isBlank() && !filter.narrows) return
         searchJob?.cancel(); selected = emptySet()
         val found = mutableListOf<Item>()
         searchResults = emptyList(); searching = true
@@ -462,7 +503,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
             var last = 0L
             try {
                 withContext(Dispatchers.IO) {
-                    files.search(start, text, { !isActive }) { item ->
+                    files.search(start, text, { !isActive }, filter = filter) { item ->
                         synchronized(found) { found += item }
                         val now = SystemClock.elapsedRealtime()
                         if (now - last > 250) { last = now; val snapshot = synchronized(found) { found.toList() }; launch(Dispatchers.Main) { if (searching) searchResults = snapshot } }
@@ -493,10 +534,17 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     fun paste(destination: Place? = place, dropped: Item? = null) {
         val target = destination ?: return
         val clip = dropped?.let { Clip(listOf(it), false) } ?: clipboard ?: return
-        if (busy) return
+        if (busy) {
+            queue = queue + (clip to target); if (dropped == null && clip.move) clipboard = null
+            notice = "Dodano do kolejki"; return
+        }
+        startPaste(clip, target, dropped == null)
+    }
+    fun clearQueue() { queue = emptyList() }
+    private fun startPaste(clip: Clip, target: Place, fromClipboard: Boolean) {
         operation("Sprawdzanie celu") {
             val conflicts = withContext(Dispatchers.IO) { files.conflicts(clip, target) }
-            if (conflicts.isEmpty()) launchTransfer(clip, target, Conflict.FAIL, dropped == null)
+            if (conflicts.isEmpty()) launchTransfer(clip, target, Conflict.FAIL, fromClipboard)
             else pendingPaste = PendingPaste(clip, target, conflicts)
         }
     }
@@ -513,6 +561,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
             longOperation("$verb ${clip.items.size} elem. do ${title(target)}") { report ->
                 val total = withContext(Dispatchers.IO) { files.measure(clip.items) { cancelRequested } }.bytes
                 var previous = 0L
+                if (!clip.move) withContext(Dispatchers.IO) { requireSpace(target, total) }
                 withContext(Dispatchers.IO) { files.transfer(clip, target, { cancelRequested }, policy, ::discard) { name, copied -> report(name, copied - previous, total); previous = copied } }
                 if (clip.move && fromClipboard) clipboard = null
                 tree.clear(); refresh()
@@ -527,6 +576,11 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
                 } else notice = message
             }
         }
+    }
+    private fun requireSpace(target: Place, bytes: Long) {
+        if (rootOf(target)?.direct != true) return
+        val free = files.file(target).usableSpace
+        check(free == 0L || free > bytes) { "Za mało miejsca: potrzeba ${formatSize(bytes)}, wolne ${formatSize(free)}" }
     }
     /** Element zastępowany przy wklejaniu: do kosza, gdy jest włączony i obsługuje ten nośnik. */
     private fun discard(item: Item) { if (trashable(listOf(item))) trash.put(files.file(item.place)) else files.delete(item) }
@@ -589,14 +643,14 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     fun submitPassword(password: String) {
         val p = passwordPrompt ?: return
         passwordPrompt = null
-        if (p.extract) extract(p.item, password) else openArchive(p.item, password)
+        if (p.extract) extract(p.item, password, p.only) else openArchive(p.item, password)
     }
-    fun extract(item: Item, password: String? = archive?.takeIf { it.item == item }?.password) {
+    fun extract(item: Item, password: String? = archive?.takeIf { it.item == item }?.password, only: Set<String>? = null) {
         val p = extractTarget(item) ?: return
         archive = null
         longOperation("Rozpakowywanie ${item.name}") { report ->
-            val folder = try { withContext(Dispatchers.IO) { archives.extract(item, p, password, { cancelRequested }) { n, b -> report(n, b, 0) } } }
-            catch (e: PasswordNeeded) { passwordPrompt = PasswordPrompt(item, true, password != null); return@longOperation }
+            val folder = try { withContext(Dispatchers.IO) { archives.extract(item, p, password, { cancelRequested }, only) { n, b -> report(n, b, 0) } } }
+            catch (e: PasswordNeeded) { passwordPrompt = PasswordPrompt(item, true, password != null, only); return@longOperation }
             tree.clear()
             if (place == p) refresh()
             notice = "Rozpakowano do ${folder.parts.last()}"
@@ -677,8 +731,8 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
         when {
             item.directory -> navigate(item.place)
             external is ExternalRequest.Pick -> pickItems(listOf(item))
-            FileRules.isMedia(item) && item.localUri != null -> {
-                val media = visible.filter { FileRules.isMedia(it) && it.localUri != null }.ifEmpty { listOf(item) }
+            FileRules.isMedia(item) -> {
+                val media = visible.filter { FileRules.isMedia(it) }.ifEmpty { listOf(item) }
                 viewer = media to media.indexOfFirst { it.place == item.place }.coerceAtLeast(0)
             }
             FileRules.isText(item) && item.size <= 2 * 1024 * 1024 -> openEditor(item)
@@ -711,6 +765,16 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
             FileProvider.getUriForFile(context, "${context.packageName}.files", target)
         }
     }
+    /** Kopia zdjęcia bez współrzędnych GPS; oryginał zostaje bez zmian. */
+    private suspend fun withoutLocation(item: Item, report: (String, Long, Long) -> Unit, total: Long): Uri = withContext(Dispatchers.IO) {
+        val folder = File(context.cacheDir, "exports/${UUID.randomUUID()}").apply { mkdirs() }
+        try {
+            val target = File(folder, item.name)
+            files.download(item, target, { cancelRequested }) { name, n -> report(name, n, total) }
+            PhotoLocation.strip(target)
+            FileProvider.getUriForFile(context, "${context.packageName}.files", target)
+        } catch (e: Throwable) { folder.deleteRecursively(); throw e }
+    }
     private fun network(items: List<Item>) = items.any { rootOf(it.place)?.network == true }
     fun openExternal(item: Item, chooser: Boolean = false) {
         if (item.directory) { navigate(item.place); return }
@@ -730,7 +794,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
         if (list.isEmpty()) { notice = "Foldery nie mogą być udostępniane – spakuj je do ZIP"; return }
         suspend fun send(report: (String, Long, Long) -> Unit) {
             val total = list.sumOf { it.size }
-            val uris = list.map { shareable(it, report, total) }
+            val uris = list.map { if (stripLocation && FileRules.isImage(it)) withoutLocation(it, report, total) else shareable(it, report, total) }
             val intent = if (uris.size == 1) Intent(Intent.ACTION_SEND).setType(list[0].mime).putExtra(Intent.EXTRA_STREAM, uris[0])
             else Intent(Intent.ACTION_SEND_MULTIPLE).setType(if (list.map { it.mime.substringBefore('/') }.distinct().size == 1) list[0].mime.substringBefore('/') + "/*" else "*/*").putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -754,17 +818,43 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     fun updateDescending(v: Boolean) { descending = v; prefs.setFlag("descending", v) }
     fun updateSort(v: Sort) { sort = v; prefs.setText("sort", v.name) }
     fun updateTrash(v: Boolean) { useTrash = v; prefs.setFlag("useTrash", v) }
+    /** Po ilu dniach elementy znikają z kosza na stałe; 0 – nigdy. */
+    var trashDays by mutableStateOf(prefs.text("trashDays", "0").toIntOrNull() ?: 0); private set
+    fun updateTrashDays(v: Int) { trashDays = v; prefs.setText("trashDays", "$v") }
+    var verifyCopies by mutableStateOf(prefs.flag("verifyCopies", false)); private set
+    fun updateVerifyCopies(v: Boolean) { verifyCopies = v; files.verify = v; prefs.setFlag("verifyCopies", v) }
+    var stripLocation by mutableStateOf(prefs.flag("stripLocation", false)); private set
+    fun updateStripLocation(v: Boolean) { stripLocation = v; prefs.setFlag("stripLocation", v) }
+
+    // ——— Kopia zapasowa ———
+    fun exportBackup(uri: Uri, password: String, vault: Boolean) = longOperation("Tworzenie kopii zapasowej", "Anulowano – kopia jest niepełna, usuń ją") { report ->
+        withContext(Dispatchers.IO) {
+            val total = if (vault) Vault.folder(context).walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0
+            (context.contentResolver.openOutputStream(uri, "wt") ?: error("Nie można zapisać kopii")).use { Backup(context).write(it, password, vault, { n, b -> report(n, b, total) }) { cancelRequested } }
+        }
+        notice = "Kopia zapasowa gotowa"
+    }
+    fun importBackup(uri: Uri, password: String) = longOperation("Przywracanie kopii zapasowej", "Anulowano – część plików mogła już wrócić") { report ->
+        val r = withContext(Dispatchers.IO) {
+            (context.contentResolver.openInputStream(uri) ?: error("Nie można odczytać kopii")).use { Backup(context).read(it, password, { n, b -> report(n, b, 0) }) { cancelRequested } }
+        }
+        roots = prefs.roots(); syncAccess(); sync.reload()
+        if (r.files > 0) updateVaultEnabled(true)
+        refresh()
+        notice = "Przywrócono: serwery ${r.servers}, pary ${r.pairs}, pliki prywatne ${r.files}. Wygląd zmieni się po ponownym uruchomieniu."
+    }
+
     fun updateThumbnails(v: Boolean) { thumbnails = v; prefs.setFlag("thumbnails", v) }
     fun updateAutoUpdate(v: Boolean) { autoUpdate = v; prefs.autoUpdate = v }
 
     // ——— Wykonywanie operacji ———
-    private fun operation(title: String, block: suspend () -> Unit) {
+    private fun operation(title: String, retry: (() -> Unit)? = null, block: suspend () -> Unit) {
         if (busy) return
         viewModelScope.launch {
             progress = Progress(title)
             try { block() }
             catch (e: CancellationException) { notice = "Anulowano" }
-            catch (e: Exception) { error = e.message ?: "Operacja nie powiodła się"; refresh() }
+            catch (e: Exception) { if (!askTrust(e, retry ?: { refresh() })) error = e.message ?: "Operacja nie powiodła się"; if (e.untrusted() == null) refresh() }
             finally { progress = null }
         }
     }
@@ -794,7 +884,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
             try { block(report) }
             catch (e: CancellationException) { notice = cancelled; tree.clear(); refresh() }
             catch (e: Exception) { error = e.message ?: "Operacja nie powiodła się"; tree.clear(); refresh() }
-            finally { progress = null; TransferService.stop(context) }
+            finally { progress = null; TransferService.stop(context, title) }
         }
     }
 
@@ -892,16 +982,14 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     fun batchRename(pairs: List<Pair<Item, String>>) {
         val changes = pairs.filter { it.first.name != it.second }
         if (changes.isEmpty()) return
-        longOperation("Zmiana nazw ${changes.size} elem.") { report ->
+        longOperation("Zmiana nazw ${changes.size} elem.", "Anulowano – przywrócono poprzednie nazwy") { report ->
             withContext(Dispatchers.IO) {
-                require(pairs.map { it.second.lowercase() }.distinct().size == pairs.size) { "Nowe nazwy powtarzają się" }
-                changes.forEach { (_, name) -> FileRules.validateName(name) }
-                changes.forEach { (item, name) ->
-                    if (cancelRequested) throw CancellationException("Anulowano")
-                    files.rename(item, name); report(name, 1, changes.size.toLong())
-                }
+                files.renameAll(changes, { cancelRequested }) { name -> report(name, 1, changes.size.toLong()) }
             }
-            selected = emptySet(); tree.clear(); refresh(); notice = "Zmieniono nazwy: ${changes.size}"
+            selected = emptySet(); tree.clear(); refresh()
+            offerUndo("Zmieniono nazwy: ${changes.size}") {
+                files.renameAll(changes.map { (item, name) -> item.copy(place = item.place.parent()!!.child(name), name = name) to item.name })
+            }
         }
     }
 
@@ -946,7 +1034,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     // ——— Blokada i folder prywatny ———
     var appLock by mutableStateOf(prefs.flag("appLock", false)); private set
     var vaultEnabled by mutableStateOf(prefs.flag("vaultEnabled", false)); private set
-    fun updateAppLock(v: Boolean) { appLock = v; prefs.setFlag("appLock", v) }
+    fun updateAppLock(v: Boolean) { appLock = v; if (!v) AppLock.locked.value = false; prefs.setFlag("appLock", v) }
     fun updateVaultEnabled(v: Boolean) { vaultEnabled = v; prefs.setFlag("vaultEnabled", v); if (!v) closeVault() }
     /** Wywoływane po udanym uwierzytelnieniu. */
     fun openVault() { vaultOpen = true; openShortcut(Place(Vault.ROOT_ID)) }
@@ -1053,19 +1141,14 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ——— Serwer Wi-Fi ———
-    var wifiServer by mutableStateOf<WifiServer?>(null); private set
-    var wifiAddress by mutableStateOf<String?>(null); private set
+    val wifiAddress get() = WifiShare.address
     fun startWifiServer() {
-        if (wifiServer != null) return
+        if (wifiAddress != null) return
         if (!access) { error = "Serwer udostępnia pamięć wewnętrzną – najpierw nadaj pełny dostęp do plików"; return }
         val ip = WifiServer.address(context) ?: run { error = "Brak połączenia z siecią Wi-Fi"; return }
-        val server = WifiServer(files, StorageAccess.INTERNAL_ID) { viewModelScope.launch { if (view == View.Browse) refresh() } }
-        try { server.start() } catch (e: Exception) { error = "Nie można uruchomić serwera: ${e.message}"; return }
-        wifiServer = server
-        wifiAddress = "http://$ip:${server.port}/?t=${server.token}"
+        try { WifiShare.start(context, ip) } catch (e: Exception) { error = "Nie można uruchomić serwera: ${e.message}" }
     }
-    fun stopWifiServer() { wifiServer?.stop(); wifiServer = null; wifiAddress = null }
-    override fun onCleared() { wifiServer?.stop(); super.onCleared() }
+    fun stopWifiServer() = WifiShare.stop()
 
     // ——— Skróty na ekranie głównym ———
     fun pinShortcut(p: Place) {

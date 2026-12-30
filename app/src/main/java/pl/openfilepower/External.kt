@@ -40,6 +40,21 @@ fun contentSize(context: Context, uri: Uri): Long = runCatching {
 }.getOrNull() ?: -1L
 
 /**
+ * Czy adres od innej aplikacji wolno otworzyć. Aplikacja czyta go ze swoimi uprawnieniami, więc wskazanie jej
+ * prywatnych danych (folder prywatny, ustawienia) wyniosłoby je na zewnątrz.
+ */
+fun acceptsExternal(context: Context, uri: Uri): Boolean = when (uri.scheme) {
+    // Adres może mieć przedrostek użytkownika systemu: content://0@pl.openfilepower.files/…
+    "content" -> uri.authority?.substringAfterLast('@') != "${context.packageName}.files" || uri.pathSegments.firstOrNull() in setOf("storage", "volumes", "exports")
+    "file" -> runCatching {
+        val file = java.io.File(uri.path!!).canonicalFile
+        val private = listOfNotNull(context.dataDir, context.cacheDir, context.filesDir, context.externalCacheDir?.parentFile).map { it.canonicalFile }
+        private.none { file.startsWith(it) } && listOf("/data", "/proc", "/dev", "/sys").none { file.startsWith(java.io.File(it).canonicalFile) }
+    }.getOrDefault(false)
+    else -> false
+}
+
+/**
  * Wejście dla innych aplikacji (osobne od głównego okna, bo to ma launchMode singleTask,
  * a wybór pliku musi zwrócić wynik do aplikacji wywołującej).
  */
@@ -72,17 +87,25 @@ class ExternalActivity : androidx.fragment.app.FragmentActivity() {
                 vm.startExternal(ExternalRequest.Pick(intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false), mimes))
             }
             Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
-                val uris = streams(intent)
+                val sent = streams(intent)
+                val uris = sent.filter { acceptsExternal(this, it) }
+                if (uris.size < sent.size) { reject(); return }
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { uris.isEmpty() }
                 if (uris.isEmpty() && text == null) { finish(); return }
                 vm.startExternal(ExternalRequest.Save(uris, text))
             }
             Intent.ACTION_VIEW -> {
                 val uri = intent.data ?: run { finish(); return }
+                if (!acceptsExternal(this, uri)) { reject(); return }
                 vm.openIncoming(uri, intent.type)
             }
             else -> finish()
         }
+    }
+
+    private fun reject() {
+        android.widget.Toast.makeText(this, pl.openfilepower.ui.tr("Ten plik należy do prywatnych danych aplikacji i nie można go tak otworzyć"), android.widget.Toast.LENGTH_LONG).show()
+        finish()
     }
 
     companion object {

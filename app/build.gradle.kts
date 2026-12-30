@@ -93,15 +93,21 @@ dependencies {
     // Protokoły sieciowe: SFTP (JSch, utrzymywany fork) i FTP/FTPS. WebDAV działa na OkHttp.
     implementation("com.github.mwiede:jsch:0.2.21")
     implementation("commons-net:commons-net:3.11.1")
-    // Archiwa: 7z/TAR/GZ/BZ2/XZ, RAR (do wersji 4) i ZIP z hasłem (AES).
+    // Archiwa: 7z/TAR/GZ/BZ2/XZ, RAR (4 i 5) i ZIP z hasłem (AES).
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
-    implementation("com.github.junrar:junrar:7.5.5")
+    implementation("com.github.junrar:junrar:8.1.2")
+    // Zależność commons-compress: wersja z poprawką CVE-2025-48924.
+    implementation("org.apache.commons:commons-lang3:3.18.0")
     implementation("net.lingala.zip4j:zip4j:2.11.5")
     // Blokada aplikacji odciskiem palca lub PIN-em urządzenia.
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")
+    // Kod QR z adresem serwera Wi-Fi.
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     testImplementation("org.robolectric:robolectric:4.18.1")
     // Prawdziwy serwer SFTP w teście; Jimfs pozwala na nazwy z „*” także na Windows.
     testImplementation("org.apache.sshd:sshd-sftp:2.21.0")

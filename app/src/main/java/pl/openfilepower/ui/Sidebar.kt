@@ -82,7 +82,7 @@ import pl.openfilepower.*
             vm.roots.filter { it.network }.forEach { root -> TreeNode(vm, Place(root.id), 0, done) }
             NavRow(Icons.Rounded.Dns, "Połącz z NAS (SMB)", false) { addNetwork(); done() }
             NavRow(Icons.Rounded.Cloud, "SFTP, FTP, WebDAV", false) { addRemote(); done() }
-            NavRow(Icons.Rounded.Wifi, if (vm.wifiServer != null) "Serwer Wi-Fi: włączony" else "Przesyłanie przez Wi-Fi", false, badge = vm.wifiServer != null) { wifiServer(); done() }
+            NavRow(Icons.Rounded.Wifi, if (vm.wifiAddress != null) "Serwer Wi-Fi: włączony" else "Przesyłanie przez Wi-Fi", false, badge = vm.wifiAddress != null) { wifiServer(); done() }
 
             if (vm.access && vm.navCategories.isNotEmpty()) {
                 SectionTitle("Kategorie") {
@@ -132,6 +132,7 @@ import pl.openfilepower.*
         LongPressMenu(menu, { menu = false }, buildList {
             add("Otwórz w nowej karcie" to { vm.navigate(p, true); done() })
             add((if (p in vm.favorites) "Usuń z ulubionych" else "Dodaj do ulubionych") to { vm.toggleFavorite(p) })
+            if (p.parts.isEmpty() && root?.network == true) add("Edytuj połączenie" to { vm.editingRoot = root; done() })
             if (p.parts.isEmpty() && root != null && !root.direct) add("Odłącz" to { vm.removeRoot(root) })
         })
         Row(Modifier.weight(1f).combinedClickable(onClick = { vm.navigate(p); done() }, onLongClick = { menu = true }).padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {

@@ -26,7 +26,9 @@ data class Release(val version: String, val notes: String, val apk: String, val 
  * i certyfikatu podpisu z zainstalowaną aplikacją, instalacja przez PackageInstaller.
  */
 class Updates(private val context: Context) {
-    private val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS)
+        // Aplikacja dopuszcza HTTP dla WebDAV w sieci domowej; aktualizacje – wyłącznie przez TLS.
+        .connectionSpecs(listOf(okhttp3.ConnectionSpec.MODERN_TLS)).build()
     private fun request(url: String) = Request.Builder().url(url).header("User-Agent", "OpenFilePower/${BuildConfig.VERSION_NAME}").build()
     fun check(): Release? {
         client.newCall(request("https://redzikowski.com/api/releases/repos/${BuildConfig.UPDATE_REPO}/releases/latest")).execute().use { response ->
