@@ -1,3 +1,9 @@
+## Niewydane
+
+- Nowy ekran Start: folder z zakładkami nośników i mapą zajętości, której legenda otwiera kategorie; wyszukiwanie w całej pamięci od razu na górze.
+- Miejsca, zdjęcia i ostatnie pliki mieszczą się na szerokości ekranu, bez przewijania w bok; na tablecie układ ma dwie kolumny.
+- Poprawka: karta pamięci na ekranie Start znowu pokazuje nazwę nośnika i wolne miejsce.
+
 ## 1.1.0
 
 - Synchronizacja: folder, którego nie da się odczytać (FTP, pamięć USB, chmura), jest błędem, a nie pustym folderem – pliki po drugiej stronie nie są już przez to usuwane.

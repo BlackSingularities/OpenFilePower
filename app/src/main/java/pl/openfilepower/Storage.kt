@@ -36,7 +36,8 @@ object StorageAccess {
 }
 
 enum class Category(val label: String) { IMAGES("Obrazy"), RAW("RAW"), VIDEO("Wideo"), AUDIO("Muzyka"), DOCUMENTS("Dokumenty"), ARCHIVES("Archiwa"), APK("Aplikacje"), DOWNLOADS("Pobrane"), LARGE("Duże pliki") }
-data class CategoryStat(val category: Category, val count: Int, val bytes: Long)
+/** [byVolume] – bajty na każdym nośniku (ścieżka → rozmiar). */
+data class CategoryStat(val category: Category, val count: Int, val bytes: Long, val byVolume: Map<String, Long> = emptyMap())
 
 /** Przegląd plików przez MediaStore (wymaga pełnego dostępu, by znać ścieżki). */
 class MediaIndex(private val context: Context) {
@@ -69,10 +70,10 @@ class MediaIndex(private val context: Context) {
             }
         }
     }
-    fun stats(): List<CategoryStat> = Category.entries.map { category ->
-        var count = 0; var bytes = 0L
-        runCatching { val (s, a) = selection(category); query(s, a, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC", Int.MAX_VALUE) { _, size, _ -> count++; bytes += size } }
-        CategoryStat(category, count, bytes)
+    fun stats(volumes: List<String> = emptyList()): List<CategoryStat> = Category.entries.map { category ->
+        var count = 0; var bytes = 0L; val split = mutableMapOf<String, Long>()
+        runCatching { val (s, a) = selection(category); query(s, a, "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC", Int.MAX_VALUE) { path, size, _ -> count++; bytes += size; volumes.firstOrNull { path.startsWith("$it/") }?.let { split[it] = (split[it] ?: 0) + size } } }
+        CategoryStat(category, count, bytes, split)
     }
     fun files(category: Category, roots: List<Root>, limit: Int = 3000): List<Item> {
         val (s, a) = selection(category)

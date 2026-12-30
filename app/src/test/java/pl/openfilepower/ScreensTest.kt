@@ -41,10 +41,35 @@ class ScreensTest {
         val global = c.getMethod("getInstance").invoke(null)
         c.getDeclaredField("mViews").apply { isAccessible = true }.get(global).let { (it as List<*>).filterIsInstance<View>() }
     }
+    /** Przykładowy telefon: dwa nośniki, zdjęcia, dokumenty i NAS. */
+    private fun home(name: String, dark: Boolean = false, nas: Boolean = true) {
+        val vm = model(); repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200)); Thread.sleep(20) }
+        vm.access = true
+        val gb = 1L shl 30
+        vm.spaces = listOf(StorageAccess.Volume("internal", "Pamięć wewnętrzna", "/i", false) to StorageAccess.Space(238 * gb, 61 * gb), StorageAccess.Volume("sd", "Karta SD", "/s", true) to StorageAccess.Space(119 * gb, 40 * gb))
+        vm.stats = listOf(Category.IMAGES to 48.2, Category.VIDEO to 71.5, Category.AUDIO to 9.4, Category.DOCUMENTS to 2.1, Category.ARCHIVES to 5.8, Category.APK to 0.7, Category.RAW to 20.0).map { (c, g) -> (g * gb).toLong().let { CategoryStat(c, 12, it, mapOf("/i" to it)) } }
+        fun file(n: String, dir: String, size: Long) = Item(Place("internal", listOf(dir, n)), n, false, size, 1_798_000_000_000, if (n.endsWith(".jpg")) "image/jpeg" else "application/octet-stream", Uri.fromFile(File(base, n)))
+        listOf("DCIM", "Pictures", "Download", "Documents", "Music", "Movies").forEach { File(base, it).mkdirs() }
+        val photos = listOf(0xFF3F6F8F, 0xFFB8643C, 0xFF35563B, 0xFF6C4A78, 0xFFD9B25A, 0xFF27384F).mapIndexed { i, c ->
+            val n = "IMG_$i.jpg"; File(base, n).outputStream().use { o -> Bitmap.createBitmap(200, 150, Bitmap.Config.ARGB_8888).apply { eraseColor(c.toInt()) }.compress(Bitmap.CompressFormat.JPEG, 80, o) }
+            file(n, "DCIM", 3_400_000)
+        }
+        vm.recent = photos + listOf(file("Umowa najmu 2026.pdf", "Documents", 482_000), file("Zestawienie kosztów remontu mieszkania – wersja ostateczna.xlsx", "Download", 91_000), file("kopia-telefonu.7z", "Download", 1_900_000_000))
+        vm.roots = listOf(Root("internal", "Pamięć wewnętrzna", Uri.fromFile(base).toString())) + if (nas) listOf(Root("nas", "NAS domowy", "smb://10.0.0.2/dom/")) else emptyList()
+        Theme.mode = if (dark) ThemeMode.DARK else ThemeMode.LIGHT
+        Preferences(RuntimeEnvironment.getApplication()).setText("theme", Theme.mode.name)
+        try { draw(name) { HomeScreen(vm, name.contains("tablet"), HomeActions({}, {}, {}, {}, {})) } } finally { Theme.mode = ThemeMode.AUTO }
+    }
+    @Test fun homeLight() = home("start-jasny")
+    @Test fun homeDark() = home("start-ciemny", dark = true, nas = false)
+    @Test @Config(qualifiers = "pl-w411dp-h1500dp-xhdpi") fun homeLong() = home("start-calosc")
+    @Test @Config(qualifiers = "w320dp-h640dp-xhdpi") fun homeSmall() = home("start-maly")
+    @Test @Config(qualifiers = "pl-w1100dp-h800dp-mdpi") fun homeTablet() = home("start-tablet", dark = true)
+
     private fun draw(name: String, content: @Composable () -> Unit) {
         val controller = Robolectric.buildActivity(FragmentActivity::class.java).apply { get().setTheme(R.style.AppTheme) }.setup()
         controller.get().setContent { AppTheme { Box(Modifier.fillMaxSize().background(Palette.Ink)) { content() } } }
-        repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200)) }
+        repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200)); Thread.sleep(30) }
         val shown = windows().filter { it.width > 0 && it.height > 0 }
         assertTrue(shown.isNotEmpty())
         shown.last().let { view ->

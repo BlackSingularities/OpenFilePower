@@ -72,7 +72,7 @@ class BrowserActions(
 @Composable fun BrowserScreen(vm: ExplorerModel, medium: Boolean, wide: Boolean, actions: BrowserActions) {
     val category = (vm.view as? View.Category)?.category
     var searchOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(vm.place, vm.view) { if (vm.query.isEmpty() && vm.searchResults == null) searchOpen = false }
+    LaunchedEffect(vm.place, vm.view) { if (vm.searchRequested) { vm.searchRequested = false; searchOpen = true } else if (vm.query.isEmpty() && vm.searchResults == null) searchOpen = false }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(horizontal = if (medium) 10.dp else 6.dp)) {
             if (vm.selecting) SelectionBar(vm)

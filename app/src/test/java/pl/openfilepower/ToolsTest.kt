@@ -32,6 +32,11 @@ class ToolsTest {
     private fun item(vararg path: String) = files.probe(Place("local", path.toList()))!!
     private fun tree(from: File = base) = from.walkTopDown().filter { it.isFile }.map { it.relativeTo(from).invariantSeparatorsPath }.sorted().toList()
 
+    @Test fun shortSizesAreEasyToRead() {
+        java.util.Locale.setDefault(java.util.Locale.US)
+        assertEquals(listOf("0 B", "1.0 KB", "1.0 GB", "177 GB", "1.0 TB"), listOf(0L, 1024L, 1L shl 30, 177L shl 30, 1L shl 40).map { pl.openfilepower.ui.shortSize(it) })
+    }
+
     // ——— Kosz ———
     private val phone get() = File(base, "telefon").apply { mkdirs() }
     private val card get() = File(base, "karta").apply { mkdirs() }

@@ -59,7 +59,7 @@ sealed interface View {
 class ExplorerModel(app: Application) : AndroidViewModel(app) {
     private val context get() = getApplication<Application>()
     val prefs = Preferences(app)
-    var roots by mutableStateOf(prefs.roots()); private set
+    var roots by mutableStateOf(prefs.roots()); internal set
     /** Folder prywatny jest źródłem tylko po uwierzytelnieniu (do najbliższej blokady). */
     var vaultOpen by mutableStateOf(false); private set
     private val vaultRoot by lazy { Vault.root(app) }
@@ -159,10 +159,10 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
     private var analysisJob: Job? = null
 
     // Ekran startowy.
-    var access by mutableStateOf(StorageAccess.granted(app)); private set
-    var spaces by mutableStateOf<List<Pair<StorageAccess.Volume, StorageAccess.Space>>>(emptyList()); private set
-    var stats by mutableStateOf<List<CategoryStat>>(emptyList()); private set
-    var recent by mutableStateOf<List<Item>>(emptyList()); private set
+    var access by mutableStateOf(StorageAccess.granted(app)); internal set
+    var spaces by mutableStateOf<List<Pair<StorageAccess.Volume, StorageAccess.Space>>>(emptyList()); internal set
+    var stats by mutableStateOf<List<CategoryStat>>(emptyList()); internal set
+    var recent by mutableStateOf<List<Item>>(emptyList()); internal set
 
     // Aktualizacje.
     var release by mutableStateOf<Release?>(null)
@@ -416,6 +416,9 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
         resetListing(); refresh()
     }
     fun goHome() { view = View.Home; resetListing(); refresh() }
+    /** Wyszukiwanie z ekranu Start: otwiera pamięć wewnętrzną z gotowym polem wyszukiwania. */
+    var searchRequested = false
+    fun openSearch() { searchRequested = true; navigate(Place(StorageAccess.INTERNAL_ID), tabs.isNotEmpty()) }
     fun openCategory(category: Category) { view = View.Category(category); resetListing(); refresh() }
     /** Folder, dla którego otwarto tworzenie nowej pary synchronizacji. */
     var syncDraft by mutableStateOf<Place?>(null)
@@ -467,7 +470,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
         if (!access) { stats = emptyList(); recent = emptyList(); return }
         coroutineScope {
             launch { recent = withContext(Dispatchers.IO) { media.recent(roots) } }
-            launch { stats = withContext(Dispatchers.IO) { media.stats() } }
+            launch { stats = withContext(Dispatchers.IO) { media.stats(spaces.map { it.first.path }) } }
         }
     }
     fun toggleFavorite(p: Place) { favorites = if (p in favorites) favorites - p else favorites + p; prefs.savePlaces("favorites", favorites) }

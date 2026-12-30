@@ -950,5 +950,14 @@ Nieznany serwer {} ({}). Otwórz go w aplikacji, aby potwierdzić odcisk. => Unk
 Zeskanuj kod drugim telefonem albo wpisz w przeglądarce komputera w tej samej sieci: => Scan the code with another phone or type this in a computer browser on the same network:
 Adres zawiera losowy klucz zmieniany przy każdym uruchomieniu – bez niego nikt w sieci nie zobaczy plików. Połączenie nie jest szyfrowane, więc używaj go w domowej sieci. Serwer działa także w tle; wyłączysz go w powiadomieniu, a po 15 minutach bez użycia zatrzyma się sam. => The address contains a random key that changes on every start – without it nobody on the network can see the files. The connection is not encrypted, so use it on your home network. The server also runs in the background; stop it from the notification, or it stops by itself after 15 minutes of inactivity.
 Źródło jest niedostępne => The source is unavailable
+Szukaj w całej pamięci => Search all storage
+{} wolne => {} free
+Zajęte {} z {} => {} of {} used
+System i inne => System, other
+Zrób porządki => Clean up
+Kończy się miejsce – zrób porządki => Running out of space – clean up
+Najnowsze zdjęcia => Latest photos
+Pokaż wszystkie => Show all
+Pokaż mniej => Show less
 Serwer WebDAV zwrócił niepełną odpowiedź => The WebDAV server returned an incomplete response
 """
