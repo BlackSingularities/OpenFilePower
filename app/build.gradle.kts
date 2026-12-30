@@ -71,7 +71,7 @@ android {
 }
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2026.01.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
@@ -83,13 +83,13 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation("androidx.exifinterface:exifinterface:1.4.1")
-    implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.coil-kt:coil-video:2.7.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("androidx.work:work-runtime-ktx:2.10.5")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
     // Protokoły sieciowe: SFTP (JSch, utrzymywany fork) i FTP/FTPS. WebDAV działa na OkHttp.
     implementation("com.github.mwiede:jsch:0.2.21")
     implementation("commons-net:commons-net:3.11.1")
@@ -101,8 +101,8 @@ dependencies {
     implementation("org.apache.commons:commons-lang3:3.18.0")
     implementation("net.lingala.zip4j:zip4j:2.11.5")
     // Blokada aplikacji odciskiem palca lub PIN-em urządzenia.
-    implementation("androidx.biometric:biometric:1.1.0")
-    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    implementation("androidx.biometric:biometric:1.4.0")
+    implementation("androidx.fragment:fragment-ktx:1.9.2")
     // Kod QR z adresem serwera Wi-Fi.
     implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
@@ -115,5 +115,5 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test:rules:1.6.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
-    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.4.1")
 }
