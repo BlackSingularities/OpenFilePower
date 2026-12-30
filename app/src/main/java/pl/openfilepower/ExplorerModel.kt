@@ -19,7 +19,7 @@ import java.util.UUID
 data class FolderTab(val id: String = UUID.randomUUID().toString(), val place: Place, val history: List<Place> = emptyList())
 data class Details(val item: Item, val values: List<Pair<String, String>>, val preview: Any? = null, val loading: Boolean = false)
 data class PendingPaste(val clip: Clip, val destination: Place, val conflicts: List<Item>)
-data class EditorState(val item: Item, val original: String, val text: String, val readOnly: Boolean = false) { val modified get() = text != original }
+data class EditorState(val item: Item, val original: String, val text: String, val readOnly: Boolean = false, val charset: java.nio.charset.Charset = Charsets.UTF_8) { val modified get() = text != original }
 data class ArchiveState(val item: Item, val entries: List<Pair<String, Long>>, val password: String? = null)
 /** Prośba o hasło do archiwum; [extract] – po podaniu od razu rozpakuj. */
 data class PasswordPrompt(val item: Item, val extract: Boolean, val wrong: Boolean)
@@ -249,9 +249,9 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
         when {
             FileRules.isMedia(item) -> viewer = listOf(item) to 0
             FileRules.isText(item) -> operation("Otwieranie ${item.name}") {
-                val text = withContext(Dispatchers.IO) { files.readText(item) }
+                val decoded = withContext(Dispatchers.IO) { files.readText(item) }
                 val writable = runCatching { context.contentResolver.openFileDescriptor(uri, "rw")?.close() }.isSuccess
-                editor = EditorState(item, text, text, readOnly = !writable)
+                editor = EditorState(item, decoded.text, decoded.text, !writable, decoded.charset)
             }
             FileRules.isArchive(item) -> openArchive(item)
             else -> openExternal(item, true)
@@ -513,7 +513,7 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
             longOperation("$verb ${clip.items.size} elem. do ${title(target)}") { report ->
                 val total = withContext(Dispatchers.IO) { files.measure(clip.items) { cancelRequested } }.bytes
                 var previous = 0L
-                withContext(Dispatchers.IO) { files.transfer(clip, target, { cancelRequested }, policy) { name, copied -> report(name, copied - previous, total); previous = copied } }
+                withContext(Dispatchers.IO) { files.transfer(clip, target, { cancelRequested }, policy, ::discard) { name, copied -> report(name, copied - previous, total); previous = copied } }
                 if (clip.move && fromClipboard) clipboard = null
                 tree.clear(); refresh()
                 val message = if (clip.move) "Przeniesiono ${clip.items.size} elem." else "Skopiowano ${clip.items.size} elem."
@@ -528,6 +528,8 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+    /** Element zastępowany przy wklejaniu: do kosza, gdy jest włączony i obsługuje ten nośnik. */
+    private fun discard(item: Item) { if (trashable(listOf(item))) trash.put(files.file(item.place)) else files.delete(item) }
     fun cancel() { cancelRequested = true; searchJob?.cancel() }
 
     // ——— Operacje na plikach ———
@@ -685,15 +687,18 @@ class ExplorerModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun openEditor(item: Item) = operation("Otwieranie ${item.name}") {
-        val text = withContext(Dispatchers.IO) { files.readText(item) }
-        editor = EditorState(item, text, text)
+        val decoded = withContext(Dispatchers.IO) { files.readText(item) }
+        editor = EditorState(item, decoded.text, decoded.text, charset = decoded.charset)
     }
-    fun saveEditor() {
+    /** [close] zamyka edytor dopiero po udanym zapisie – przy błędzie tekst zostaje na ekranie. */
+    fun saveEditor(close: Boolean = false) {
         val e = editor ?: return
         operation("Zapisywanie") {
-            withContext(Dispatchers.IO) { files.overwrite(e.item, e.text.toByteArray()) }
-            editor?.takeIf { it.item == e.item }?.let { editor = it.copy(original = e.text) }
-            notice = "Zapisano ${e.item.name}"; refresh()
+            val (bytes, charset) = TextCoding.encode(e.text, e.charset)
+            withContext(Dispatchers.IO) { files.overwrite(e.item, bytes) }
+            editor?.takeIf { it.item == e.item }?.let { editor = if (close && it.text == e.text) null else it.copy(original = e.text, charset = charset) }
+            notice = if (charset == e.charset) "Zapisano ${e.item.name}" else "Zapisano ${e.item.name} w UTF-8, bo poprzednie kodowanie nie ma wpisanych znaków"
+            refresh()
         }
     }
     /** Plik lokalny – bezpośredni URI; z NAS – pobranie do pamięci podręcznej, które można anulować. */

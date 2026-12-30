@@ -72,7 +72,7 @@ import pl.openfilepower.*
     }
     if (confirmClose) DarkDialog("Zapisać zmiany?", { confirmClose = false }, buttons = {
         PillButton("Odrzuć", primary = false) { confirmClose = false; close() }
-        PillButton("Zapisz") { confirmClose = false; vm.saveEditor(); close() }
+        PillButton("Zapisz", enabled = !vm.busy) { confirmClose = false; vm.saveEditor(close = true) }
     }) { Text("Plik ${state.item.name} ma niezapisane zmiany.", color = Palette.TextDim, fontSize = 13.sp) }
 }
 

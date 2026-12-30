@@ -64,6 +64,8 @@ android {
     }
     buildFeatures { compose = true; buildConfig = true; resValues = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    // Robolectric: testy Files, SAF i kosza bez urządzenia (korzysta ze scalonego manifestu debug).
+    testOptions { unitTests.isIncludeAndroidResources = true }
     lint { checkReleaseBuilds = false; disable += setOf("ScopedStorage", "QueryAllPackagesPermission", "ProtectedPermissions") }
     packaging { resources.excludes += setOf("META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/INDEX.LIST", "/META-INF/{AL2.0,LGPL2.1}") }
 }
@@ -100,6 +102,10 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    // Prawdziwy serwer SFTP w teście; Jimfs pozwala na nazwy z „*” także na Windows.
+    testImplementation("org.apache.sshd:sshd-sftp:2.21.0")
+    testImplementation("com.google.jimfs:jimfs:1.3.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test:rules:1.6.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

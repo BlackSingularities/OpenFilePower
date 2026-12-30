@@ -78,7 +78,7 @@ class FilesSide(private val files: Files, private val base: Place, private val d
         while (queue.isNotEmpty()) {
             if (cancelled()) throw java.util.concurrent.CancellationException("Anulowano")
             val folder = queue.removeFirst()
-            for (item in files.list(place(folder))) {
+            for (item in files.list(place(folder), complete = true)) {
                 if (!filter.accept(item.name)) continue
                 val path = if (folder.isEmpty()) item.name else "$folder/${item.name}"
                 result[path] = entry(path, item)
@@ -111,7 +111,7 @@ class FilesSide(private val files: Files, private val base: Place, private val d
     override fun delete(path: String, directory: Boolean): Boolean {
         val item = files.probe(place(path)) ?: return true
         if (item.directory) {
-            if (files.list(item.place).isNotEmpty()) return false
+            if (files.list(item.place, complete = true).isNotEmpty()) return false
             files.delete(item)
         } else (discard ?: files::delete)(item)
         return true

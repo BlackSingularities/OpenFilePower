@@ -61,11 +61,22 @@ data class RemoteAddress(val protocol: RemoteProtocol, val host: String, val por
     }
 }
 
+/** Zapamiętane odciski kluczy serwerów SFTP („host:port” → odcisk). */
+interface HostKeys {
+    fun known(server: String): String?
+    fun remember(server: String, fingerprint: String)
+}
+
 object RemoteConnections {
+    private fun hostKeys(context: Context) = object : HostKeys {
+        private val prefs = context.getSharedPreferences("hostkeys", Context.MODE_PRIVATE)
+        override fun known(server: String) = prefs.getString(server, null)
+        override fun remember(server: String, fingerprint: String) { prefs.edit().putString(server, fingerprint).apply() }
+    }
     fun open(context: Context, root: Root): RemoteFs {
         val a = RemoteAddress.parse(root.address)
         return when (a.protocol) {
-            RemoteProtocol.SFTP -> SftpFs(context, a, root.user, root.password)
+            RemoteProtocol.SFTP -> SftpFs(hostKeys(context), a, root.user, root.password)
             RemoteProtocol.FTP, RemoteProtocol.FTPS -> FtpFs(a, root.user, root.password)
             RemoteProtocol.WEBDAV, RemoteProtocol.WEBDAVS -> WebDavFs(a, root.user, root.password)
         }
@@ -80,7 +91,7 @@ private fun join(base: List<String>, path: List<String>) = "/" + (base + path).j
  * SFTP z zaufaniem przy pierwszym połączeniu: odcisk klucza serwera zapisywany jest przy pierwszym
  * połączeniu, a jego zmiana przerywa połączenie (ochrona przed podszyciem się pod serwer).
  */
-class SftpFs(private val context: Context, private val a: RemoteAddress, private val user: String, private val password: String) : RemoteFs {
+class SftpFs(private val hostKeys: HostKeys, private val a: RemoteAddress, private val user: String, private val password: String) : RemoteFs {
     private val jsch = com.jcraft.jsch.JSch()
     private var session: com.jcraft.jsch.Session? = null
     private var channel: com.jcraft.jsch.ChannelSftp? = null
@@ -93,12 +104,11 @@ class SftpFs(private val context: Context, private val a: RemoteAddress, private
         s.setConfig("PreferredAuthentications", "password,keyboard-interactive")
         s.timeout = 15000
         s.connect(15000)
-        val prefs = context.getSharedPreferences("hostkeys", Context.MODE_PRIVATE)
         val key = "${a.host}:${a.port}"
         val fingerprint = s.hostKey.getFingerPrint(jsch)
-        val known = prefs.getString(key, null)
+        val known = hostKeys.known(key)
         if (known != null && known != fingerprint) { s.disconnect(); error("Klucz serwera ${a.host} zmienił się ($fingerprint). Połączenie przerwane – usuń i dodaj serwer ponownie, jeśli zmiana jest zamierzona.") }
-        if (known == null) prefs.edit().putString(key, fingerprint).apply()
+        if (known == null) hostKeys.remember(key, fingerprint)
         session = s
         return s
     }
@@ -108,38 +118,40 @@ class SftpFs(private val context: Context, private val a: RemoteAddress, private
         return block(c)
     }
     private fun full(p: List<String>) = join(a.base, p)
+    /** JSch rozwija „*” i „?” w ścieżkach jak powłoka (usunięcie pliku „*” skasowałoby cały folder) – znaki specjalne poprzedzamy „\\”. Nie dotyczy mkdir. */
+    private fun exact(p: List<String>) = full(p).replace(Regex("[\\\\*?]")) { "\\" + it.value }
     private fun missing(e: Exception) = e is com.jcraft.jsch.SftpException && e.id == com.jcraft.jsch.ChannelSftp.SSH_FX_NO_SUCH_FILE
 
     override fun list(path: List<String>): List<RemoteEntry> = sftp { c ->
         @Suppress("UNCHECKED_CAST")
-        (c.ls(full(path)) as java.util.Vector<com.jcraft.jsch.ChannelSftp.LsEntry>)
+        (c.ls(exact(path)) as java.util.Vector<com.jcraft.jsch.ChannelSftp.LsEntry>)
             .filter { it.filename != "." && it.filename != ".." }
             .map { RemoteEntry(it.filename, it.attrs.isDir, it.attrs.size, it.attrs.mTime * 1000L) }
     }
     override fun stat(path: List<String>): RemoteEntry? = try {
-        sftp { c -> c.stat(full(path)).let { RemoteEntry(path.lastOrNull() ?: "", it.isDir, it.size, it.mTime * 1000L) } }
+        sftp { c -> c.stat(exact(path)).let { RemoteEntry(path.lastOrNull() ?: "", it.isDir, it.size, it.mTime * 1000L) } }
     } catch (e: Exception) { if (missing(e)) null else throw e }
     // Strumienie dostają własny kanał – kopiowanie między dwoma plikiem na tym samym serwerze działa równolegle.
     override fun input(path: List<String>): InputStream {
         val c = newChannel()
-        return object : FilterInputStream(c.get(full(path))) { override fun close() { try { super.close() } finally { c.disconnect() } } }
+        return object : FilterInputStream(c.get(exact(path))) { override fun close() { try { super.close() } finally { c.disconnect() } } }
     }
     override fun output(path: List<String>): OutputStream {
         val c = newChannel()
-        return object : FilterOutputStream(c.put(full(path), com.jcraft.jsch.ChannelSftp.OVERWRITE)) {
+        return object : FilterOutputStream(c.put(exact(path), com.jcraft.jsch.ChannelSftp.OVERWRITE)) {
             override fun write(b: ByteArray, off: Int, len: Int) { out.write(b, off, len) }
             override fun close() { try { super.close() } finally { c.disconnect() } }
         }
     }
     override fun mkdir(path: List<String>) = sftp { it.mkdir(full(path)) }
-    override fun rename(from: List<String>, to: List<String>) = sftp { it.rename(full(from), full(to)) }
+    override fun rename(from: List<String>, to: List<String>) = sftp { it.rename(exact(from), exact(to)) }
     override fun delete(path: List<String>, directory: Boolean) {
         if (directory) {
             list(path).forEach { delete(path + it.name, it.directory) }
-            sftp { it.rmdir(full(path)) }
-        } else sftp { it.rm(full(path)) }
+            sftp { it.rmdir(exact(path)) }
+        } else sftp { it.rm(exact(path)) }
     }
-    override fun setModified(path: List<String>, time: Long) { runCatching { sftp { it.setMtime(full(path), (time / 1000).toInt()) } } }
+    override fun setModified(path: List<String>, time: Long) { runCatching { sftp { it.setMtime(exact(path), (time / 1000).toInt()) } } }
     @Synchronized override fun close() { runCatching { channel?.disconnect() }; runCatching { session?.disconnect() }; channel = null; session = null }
 }
 
@@ -169,11 +181,23 @@ class FtpFs(private val a: RemoteAddress, private val user: String, private val 
     private fun entry(f: org.apache.commons.net.ftp.FTPFile) = RemoteEntry(f.name.substringAfterLast('/'), f.isDirectory, if (f.isDirectory) 0 else f.size, f.timestamp?.timeInMillis ?: 0)
 
     override fun list(path: List<String>): List<RemoteEntry> = ftp { c ->
-        c.listFiles(full(path)).filter { it != null && it.name != "." && it.name != ".." }.map(::entry)
+        // Biblioteka zwraca pustą listę także po odmowie lub zerwaniu transferu. Pusty wynik oznaczałby
+        // dla synchronizacji, że pliki usunięto, więc każde nieudane listowanie musi być błędem.
+        check(c.changeWorkingDirectory(full(path)), c, "Nie można otworzyć folderu")
+        val found = c.listFiles()
+        // vsftpd zgłasza brak uprawnień kodem 226 z dopiskiem „failed to open directory”.
+        check(org.apache.commons.net.ftp.FTPReply.isPositiveCompletion(c.replyCode) && !c.replyString.contains("failed to open", true), c, "Nie można odczytać folderu")
+        found.filter { it != null && it.name != "." && it.name != ".." }.map(::entry)
     }
     override fun stat(path: List<String>): RemoteEntry? {
         if (path.isEmpty()) return RemoteEntry("", true, 0, 0)
-        return list(path.dropLast(1)).firstOrNull { it.name == path.last() }
+        val parent = path.dropLast(1)
+        val siblings = try { list(parent) } catch (e: IOException) {
+            // Brak folderu nadrzędnego to brak pliku; każdy inny problem pozostaje błędem.
+            if (parent.isNotEmpty() && stat(parent) == null) return null
+            throw e
+        }
+        return siblings.firstOrNull { it.name == path.last() }
     }
     // Transfer danych blokuje połączenie sterujące, więc każdy strumień ma własne połączenie.
     override fun input(path: List<String>): InputStream {
@@ -226,7 +250,7 @@ class WebDavFs(private val a: RemoteAddress, user: String, password: String) : R
         val body = propfind.toRequestBody("application/xml; charset=utf-8".toMediaType())
         execute(request(url(p, true)).method("PROPFIND", body).header("Depth", depth).build(), allow404 = true).use { response ->
             if (response.code == 404) return null
-            return parse(response.body?.byteStream() ?: return emptyList())
+            return parse(response.body?.byteStream() ?: throw IOException("Serwer WebDAV zwrócił pustą odpowiedź"))
         }
     }
     private fun parse(stream: InputStream): List<Pair<String, RemoteEntry>> {

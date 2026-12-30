@@ -1,3 +1,10 @@
+## Niewydane
+
+- Synchronizacja: folder, którego nie da się odczytać (FTP, pamięć USB, chmura), jest błędem, a nie pustym folderem – pliki po drugiej stronie nie są już przez to usuwane.
+- „Zastąp”: poprzednia wersja znika dopiero po pełnym zapisaniu nowej, a gdy kosz jest włączony i obsługuje dany nośnik, trafia do kosza. Zastąpienie pliku nim samym (ten sam folder dodany jako dwa źródła) niczego nie usuwa.
+- Edytor tekstu zachowuje kodowanie pliku (np. Windows-1250), a przy nieudanym zapisie nie zamyka się i nie gubi tekstu.
+- SFTP: znaki „*”, „?” i „\” w nazwach są traktowane dosłownie – usunięcie pliku „*” nie kasuje pozostałych plików w folderze.
+
 ## 1.0.12
 
 - Zaznaczanie: przytrzymany element zostaje zaznaczony po zdjęciu palca, a kolejne dotknięcia dokładają lub zdejmują pojedyncze elementy – można zaznaczyć np. 5. i 10. bez przeciągania.
