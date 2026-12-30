@@ -4,6 +4,18 @@
 - „Zastąp”: poprzednia wersja znika dopiero po pełnym zapisaniu nowej, a gdy kosz jest włączony i obsługuje dany nośnik, trafia do kosza. Zastąpienie pliku nim samym (ten sam folder dodany jako dwa źródła) niczego nie usuwa.
 - Edytor tekstu zachowuje kodowanie pliku (np. Windows-1250), a przy nieudanym zapisie nie zamyka się i nie gubi tekstu.
 - SFTP: znaki „*”, „?” i „\” w nazwach są traktowane dosłownie – usunięcie pliku „*” nie kasuje pozostałych plików w folderze.
+- Serwery: aplikacja pokazuje odcisk nieznanego klucza SFTP lub własnego certyfikatu FTPS/WebDAV i nie wysyła hasła, dopóki go nie potwierdzisz. Zmiana klucza jest zgłaszana osobno.
+- SFTP z kluczem SSH, podpisywanie pakietów SMB, działający WebDAV po HTTP i edycja zapisanego serwera bez usuwania go.
+- Miniatury i podgląd zdjęć oraz odtwarzanie filmów prosto z NAS i serwerów.
+- Transfery: kolejka, wznawianie pobierania po zerwaniu połączenia, opcjonalne sprawdzanie kopii SHA-256, kontrola wolnego miejsca; na serwerze nie zostają ucięte pliki. Daty plików są zachowywane na SMB, SFTP i FTP.
+- Synchronizacja w tle domyślnie tylko przez Wi-Fi (także w istniejących parach – można wyłączyć), opcjonalnie tylko podczas ładowania.
+- Kosz działa też na kartach SD, znosi uszkodzenie listy i może opróżniać się sam (domyślnie wyłączone).
+- Archiwa: RAR 5, rozpakowywanie wybranych plików, ochrona przed archiwami zapełniającymi pamięć.
+- Masowa zmiana nazw: zamiana nazw między plikami, cofanie i powrót do poprzednich nazw po błędzie.
+- Wyszukiwanie w treści plików, według daty i rozmiaru.
+- Serwer Wi-Fi: kod QR, działanie w tle z powiadomieniem, automatyczne wyłączenie po 15 minutach bez użycia, dłuższy klucz i blokada zgadywania; przerwane przesyłanie nie zostawia uciętego pliku.
+- Prywatność: opcja usuwania lokalizacji z udostępnianych zdjęć, blokada zasłania także okna dialogowe i podgląd w ostatnich aplikacjach, wyłączenie blokady wymaga potwierdzenia, a inne aplikacje nie mogą wskazać plików z folderu prywatnego.
+- Szyfrowana kopia zapasowa ustawień, serwerów, par synchronizacji i folderu prywatnego.
 
 ## 1.0.12
 
