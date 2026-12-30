@@ -98,7 +98,7 @@ dependencies {
     implementation("org.tukaani:xz:1.10")
     implementation("com.github.junrar:junrar:8.1.2")
     // Zależność commons-compress: wersja z poprawką CVE-2025-48924.
-    implementation("org.apache.commons:commons-lang3:3.18.0")
+    implementation("org.apache.commons:commons-lang3:3.22.0")
     implementation("net.lingala.zip4j:zip4j:2.11.5")
     // Blokada aplikacji odciskiem palca lub PIN-em urządzenia.
     implementation("androidx.biometric:biometric:1.1.0")
