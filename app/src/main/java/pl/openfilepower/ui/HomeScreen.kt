@@ -165,7 +165,7 @@ private val MapCategories = listOf(Category.IMAGES, Category.VIDEO, Category.AUD
                     }
                 }
             }
-            if (vm.access) Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (vm.access) Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
                 FolderButton("Duże pliki", Icons.Rounded.DataUsage) { vm.openCategory(Category.LARGE) }
                 FolderButton(if (space.fraction > 0.9f) "Kończy się miejsce – zrób porządki" else "Zrób porządki", Icons.Rounded.CleaningServices) { vm.openCleanup() }
             }

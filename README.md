@@ -18,9 +18,9 @@
 </p>
 
 <p align="center">
-  <img src="docs/readme/screenshot-1.webp" alt="Ekran główny: najnowsze pliki, miejsca i kategorie" width="260">
-  <img src="docs/readme/screenshot-2.webp" alt="OpenFilePower – Start (Android)" width="260">
-  <img src="docs/readme/screenshot-3.webp" alt="OpenFilePower – Galeria (Android)" width="260">
+  <img src="docs/readme/screenshot-1.webp" alt="OpenFilePower – Start: mapa pamięci, miejsca i najnowsze zdjęcia" width="260">
+  <img src="docs/readme/screenshot-2.webp" alt="OpenFilePower – Galeria (Android)" width="260">
+  <img src="docs/readme/screenshot-3.webp" alt="OpenFilePower – karty folderów (Android)" width="260">
 </p>
 <!-- header:end -->
 
