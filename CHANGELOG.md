@@ -1,4 +1,4 @@
-## Niewydane
+## 1.2.0
 
 - Nowy ekran Start: folder z zakładkami nośników i mapą zajętości, której legenda otwiera kategorie; wyszukiwanie w całej pamięci od razu na górze.
 - Miejsca, zdjęcia i ostatnie pliki mieszczą się na szerokości ekranu, bez przewijania w bok; na tablecie układ ma dwie kolumny.
